@@ -101,6 +101,13 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfoPtr);
     uint64_t platformUbBytes = 0;
     ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, platformUbBytes);
+    // FSAO-style row-group parallelism: dispatch one block per AIV core and
+    // let each core resolve the request groups whose index % coreNum matches
+    // its block id. This replaces SetBlockDim(rows), whose per-block queueing
+    // delay grows with concurrency and dominates A3 TPOT above 10 concurrent
+    // requests. coreNum 1 preserves the legacy one-block-per-group behavior.
+    const uint32_t aivNum = ascendcPlatform.GetCoreNumAiv();
+    const uint32_t coreNum = aivNum > 0 ? aivNum : 1u;
     // The arch22 def registers the same tiling for ascend910b/ascend910_93;
     // those builds dispatch the scalar-UB resolver instead of the A5 SIMT
     // kernel, so the UB budget and hash capacity follow the arch22 formulas.
@@ -229,11 +236,12 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     tiling.set_attentionStride(*attentionStride);
     tiling.set_countsStride(*countsStride);
     tiling.set_byteMissMask(*byteMissMask);
+    tiling.set_coreNum(coreNum);
 
     tiling.SaveToBuffer(rawTiling->GetData(), rawTiling->GetCapacity());
     rawTiling->SetDataSize(tiling.GetDataSize());
 
-    context->SetBlockDim(static_cast<uint32_t>(rows));
+    context->SetBlockDim(coreNum);
     workspace[0] = 0;
     return ge::GRAPH_SUCCESS;
 }

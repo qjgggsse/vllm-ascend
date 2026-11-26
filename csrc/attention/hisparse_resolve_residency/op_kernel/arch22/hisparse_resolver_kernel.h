@@ -408,27 +408,39 @@ public:
         return true;
     }
 
-    __aicore__ inline void Process()
+    // Resolve one request group [groupStart, groupEnd). This is the body
+    // formerly inlined in Process(); it is now called once per group by the
+    // FSAO-style round-robin loop so that all AIV cores cooperatively resolve
+    // request groups instead of one block per row.
+    __aicore__ inline void ProcessGroup(int32_t groupStart, int32_t groupEnd, int32_t validRows)
     {
-        first = GetBlockIdx();
-        int32_t validRows = rows;
-        if (d.pointers[18]) {
-            validRows = Read<int32_t>(d.pointers[18]);
-            validRows = validRows < 0 ? 0 : (validRows > rows ? rows : validRows);
-        }
-        request = first < validRows ? Request(first) : -1;
-        end = first + 1;
+        first = groupStart;
+        end = groupEnd;
+        request = Request(first);
         state = request;
         if (d.pointers[2]) {
             state = request >= 0 && request < d.geometry[5] ? Read<int32_t>(d.pointers[2], request) : -1;
         }
+        // Reset per-group caches so each group sees a clean single-entry
+        // page/block state (same invariant as the legacy one-block-per-group
+        // launch, where each block constructed a fresh Resolver).
+        reqCol = -1;
+        reqPage = 0;
+        stCol = -1;
+        stPage = 0;
+        blkCol = -1;
+        blkPage = 0;
+        srcCols = 0;
+        resCols = 0;
+        references = 0;
+        misses = 0;
+        error = 0;
         bool valid = state >= 0 && state < d.geometry[6] && first < validRows;
         // Every row uses the same immutable request-table proof. A successful
         // proof only publishes this row and never mutates Hot/LRU state.
         if (valid && PublishResident()) return;
         // Mixed requests retain a single writer for their union and all rows.
         if (first < validRows && first && d.pointers[1] && Request(first - 1) == request) return;
-        while (d.pointers[1] && end < validRows && Request(end) == request) ++end;
         if (!valid) {
             Publish(false);
             return;
@@ -533,6 +545,37 @@ public:
             Store(d.pointers[7], int64_t(state) * hot + base, lruOut, count);
         }
         Publish(true);
+    }
+
+    // FSAO-style row-group round-robin dispatch (see fused_sparse_attention_overlap
+    // RunAllCoreSelectionUpdate). SetBlockDim is now the AIV core count, not the
+    // row count, so each core resolves the request groups whose index % coreNum
+    // equals its block id. This eliminates the SetBlockDim(rows) per-block
+    // queueing delay that grows with concurrency and dominates A3 TPOT above
+    // 10 concurrent requests. coreNum 0/1 preserves the legacy behavior where
+    // each block owns exactly one group.
+    __aicore__ inline void Process()
+    {
+        int32_t validRows = rows;
+        if (d.pointers[18]) {
+            validRows = Read<int32_t>(d.pointers[18]);
+            validRows = validRows < 0 ? 0 : (validRows > rows ? rows : validRows);
+        }
+        const int32_t blockIdx = GetBlockIdx();
+        const int32_t coreNum = int32_t(d.geometry[25]);
+        const bool parallel = coreNum > 1;
+        int32_t groupIdx = 0;
+        int32_t row = 0;
+        while (row < validRows) {
+            int32_t groupStart = row;
+            int32_t groupEnd = row + 1;
+            while (d.pointers[1] && groupEnd < validRows && Request(groupEnd) == Request(groupStart)) ++groupEnd;
+            if (!parallel || groupIdx % coreNum == blockIdx) {
+                ProcessGroup(groupStart, groupEnd, validRows);
+            }
+            row = groupEnd;
+            ++groupIdx;
+        }
     }
 
     __aicore__ inline void Publish(bool valid)

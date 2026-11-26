@@ -80,6 +80,7 @@ extern "C" __global__ __aicore__ void hisparse_resolve_residency(
     descriptor.geometry[22] = tilingData.hashSize;
     descriptor.geometry[23] = tilingData.attentionCapacity;
     descriptor.geometry[24] = tilingData.byteMissMask;
+    descriptor.geometry[25] = tilingData.coreNum;
     AscendC::TPipe pipe;
     Resolver resolver(descriptor, pipe);
     resolver.Process();

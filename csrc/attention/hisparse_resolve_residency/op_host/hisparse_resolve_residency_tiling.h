@@ -38,6 +38,13 @@ TILING_DATA_FIELD_DEF(uint64_t, hashSize);
 TILING_DATA_FIELD_DEF(uint64_t, attentionCapacity);
 TILING_DATA_FIELD_DEF(uint64_t, byteMissMask);
 TILING_DATA_FIELD_DEF(uint32_t, ubBytes);
+// FSAO-style row-group parallelism: the number of AIV cores that
+// cooperatively resolve request groups. Each core processes the groups
+// whose index % coreNum == GetBlockIdx(), so SetBlockDim(coreNum)
+// replaces SetBlockDim(rows) and the per-group resolve time no longer
+// grows with concurrency. 0/1 preserves the legacy one-block-per-group
+// behavior.
+TILING_DATA_FIELD_DEF(uint32_t, coreNum);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(HisparseResolveResidency, HisparseResolveResidencyTilingData)
