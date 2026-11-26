@@ -1777,6 +1777,18 @@ void hisparse_resolve_residency_meta(
     const std::optional<at::Tensor>&, const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
     int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) {}
 
+// hisparse_resolve_residency_aicpu: AICPU variant with the identical in-place
+// ABI. The meta kernel is the same no-op; the AICPU CpuKernel runs on the
+// physically parallel AICPU compute unit to overlap with the AIV gather.
+void hisparse_resolve_residency_aicpu_meta(
+    const at::Tensor&, const at::Tensor&, const std::optional<at::Tensor>&,
+    const std::optional<at::Tensor>&, const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
+    const std::optional<at::Tensor>&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, const at::Tensor&, const std::optional<at::Tensor>&,
+    const std::optional<at::Tensor>&, const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
+    const std::optional<at::Tensor>&, const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
+    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) {}
+
 void npu_indexer_region_score_ids_out_meta(
     const at::Tensor &query, const at::Tensor &weights, const at::Tensor &keySummary,
     const at::Tensor &actualKvLengths, const at::Tensor &blockTable, const at::Tensor &cuSeqLens,
@@ -1929,6 +1941,8 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     // hisparse_resolve_residency mutates caller-owned buffers and returns no
     // values, so the meta registration is a no-op.
     ops.impl("hisparse_resolve_residency", &vllm_ascend::meta::hisparse_resolve_residency_meta);
+    // hisparse_resolve_residency_aicpu: AICPU variant, same no-op meta.
+    ops.impl("hisparse_resolve_residency_aicpu", &vllm_ascend::meta::hisparse_resolve_residency_aicpu_meta);
     // indexer_region_score
     ops.impl("npu_indexer_region_score.ids_out", &vllm_ascend::meta::npu_indexer_region_score_ids_out_meta);
 }

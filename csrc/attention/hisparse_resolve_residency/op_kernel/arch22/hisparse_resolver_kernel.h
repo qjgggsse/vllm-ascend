@@ -25,6 +25,11 @@ constexpr int32_t kMiss = 0x40000000;
 constexpr int32_t kSlotMask = 0xFFFF;
 constexpr int32_t kTile = 256;
 constexpr int32_t kMaxResidentColumns = 1024;
+// Source/Resident page tables are read one entry per token on the cold path.
+// A request group reuses the same request/state for every row, so the leading
+// (topk / blockSpan) columns are prefetched once into UB and Translate reads
+// them from the LocalTensor instead of issuing per-token GM scalar loads.
+constexpr int32_t kMaxTableCols = 16;
 
 
 template <typename T>
@@ -68,11 +73,21 @@ public:
         pipe.InitBuffer(tagsBuffer, hot * sizeof(int32_t));
         pipe.InitBuffer(orderBuffer, hot * sizeof(int32_t));
         pipe.InitBuffer(ioBuffer, 2 * kTile * sizeof(int32_t));
+        // Prefetch scratch for the current request's source/resident page rows.
+        // Two kMaxTableCols-wide slots: [0..cols) source, [kMaxTableCols..) resident.
+        pipe.InitBuffer(tableBuffer, 2 * kMaxTableCols * sizeof(int32_t));
         keys = keysBuffer.Get<int32_t>();
         values = valuesBuffer.Get<int32_t>();
         tags = tagsBuffer.Get<int32_t>();
         order = orderBuffer.Get<int32_t>();
         io = ioBuffer.Get<int32_t>();
+        tables = tableBuffer.Get<int32_t>();
+        if (d.pointers[3]) {
+            sourceGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[3]));
+        }
+        if (d.pointers[4]) {
+            residentGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[4]));
+        }
     }
 
     __aicore__ inline int32_t Request(int32_t row) const
@@ -80,50 +95,56 @@ public:
         return d.pointers[1] ? Read<int32_t>(d.pointers[1], row) : row;
     }
 
-    // Page tables repeat one entry across geometry[10]/[14] consecutive
-    // tokens and the block table across geometry[16] slots, so the last
-    // valid entry is cached to drop the dependent GM scalar loads that
-    // dominate the fallback path. No in-kernel writer mutates these tables,
-    // and request/state stay fixed for the whole group, so the cache is
-    // stable between resets at construction time.
+    // Prefetch the current request's source and resident page rows into UB.
+    // Translate then reads them from the LocalTensor, eliminating the per-token
+    // GM scalar loads that dominate the cold path. request/state are fixed for
+    // the whole group, so one prefetch covers every row.
+    __aicore__ inline void PrefetchTables()
+    {
+        srcCols = 0;
+        resCols = 0;
+        if (!d.pointers[3]) return;
+        srcCols = int32_t(d.geometry[8]);
+        if (srcCols > kMaxTableCols) srcCols = kMaxTableCols;
+        if (srcCols > 0 && request >= 0 && request < d.geometry[7]) {
+            DataCopyPad(tables, sourceGm[int64_t(request) * d.geometry[9]],
+                        DataCopyExtParams{1, uint32_t(srcCols * sizeof(int32_t)), 0, 0, 0},
+                        DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+        }
+        if (d.pointers[4]) {
+            resCols = int32_t(d.geometry[12]);
+            if (resCols > kMaxTableCols) resCols = kMaxTableCols;
+            if (resCols > 0 && state >= 0 && state < d.geometry[11]) {
+                DataCopyPad(tables[kMaxTableCols], residentGm[int64_t(state) * d.geometry[13]],
+                            DataCopyExtParams{1, uint32_t(resCols * sizeof(int32_t)), 0, 0, 0},
+                            DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+            }
+        }
+        Sync<HardEvent::MTE2_S>();
+    }
+
+    // Source/Resident page rows are prefetched by PrefetchTables; Translate
+    // reads the cached columns from UB instead of issuing per-token GM scalar
+    // loads. The block table (hot_table) is read through Physical, whose slot
+    // access pattern is sparse and retains its single-entry cache.
     __aicore__ inline void Translate(int32_t token, int32_t &host, int32_t &device)
     {
         host = token;
         device = -1;
         if (d.pointers[3]) {
-            const uint64_t reqTable = d.pointers[3];
-            const uint64_t stateTable = d.pointers[4];
-            const int64_t reqStride = d.geometry[9];
-            const int64_t stateStride = d.geometry[13];
             const int32_t tokenSpan = d.geometry[10];
             const int32_t residentSpan = d.geometry[14];
             int32_t col = token >= 0 ? token / tokenSpan : -1;
-            bool valid = token >= 0 && request >= 0 && request < d.geometry[7] && col < d.geometry[8];
-            if (valid) {
-                int32_t page;
-                if (col == reqCol) {
-                    page = reqPage;
-                } else {
-                    page = Read<int32_t>(reqTable, int64_t(request) * reqStride + col);
-                    reqCol = col;
-                    reqPage = page;
-                }
+            if (token >= 0 && request >= 0 && request < d.geometry[7] && col >= 0 && col < srcCols) {
+                const int32_t page = tables.GetValue(col);
                 host = page > 0 ? page * tokenSpan + token % tokenSpan : -1;
             } else {
                 host = -1;
             }
-            if (stateTable) {
+            if (d.pointers[4]) {
                 col = token >= 0 ? token / residentSpan : -1;
-                valid = token >= 0 && state >= 0 && state < d.geometry[11] && col < d.geometry[12];
-                if (valid) {
-                    int32_t resident;
-                    if (col == stCol) {
-                        resident = stPage;
-                    } else {
-                        resident = Read<int32_t>(stateTable, int64_t(state) * stateStride + col);
-                        stCol = col;
-                        stPage = resident;
-                    }
+                if (token >= 0 && state >= 0 && state < d.geometry[11] && col >= 0 && col < resCols) {
+                    const int32_t resident = tables.GetValue(kMaxTableCols + col);
                     device = resident >= 0 && resident != d.geometry[15]
                         ? resident * residentSpan + token % residentSpan : -1;
                 }
@@ -413,6 +434,10 @@ public:
             return;
         }
         if (PublishResident(true)) return;
+        // Prefetch the current request's source/resident page rows into UB once
+        // for the whole group. Translate reads them from the LocalTensor for
+        // every cold-path row, eliminating per-token GM scalar loads.
+        PrefetchTables();
         for (int32_t h = 0; h < hashSize; ++h) keys.SetValue(h, -1);
         // Construct the entire cold union before inspecting or evicting Hot.
         // Descriptor fields are hoisted into locals: the compiler cannot
@@ -617,10 +642,13 @@ private:
     int32_t rows, topk, hot, hashSize;
     int32_t first = 0, end = 0, request = -1, state = -1;
     int32_t references = 0, misses = 0, error = 0;
-    // Last valid page/block-table entries cached by Translate/Physical.
-    int32_t reqCol = -1, reqPage = 0, stCol = -1, stPage = 0, blkCol = -1, blkPage = 0;
-    TBuf<TPosition::VECCALC> keysBuffer, valuesBuffer, tagsBuffer, orderBuffer, ioBuffer;
-    LocalTensor<int32_t> keys, values, tags, order, io;
+    // Hot block-table cache used by Physical (slot access is sparse, not
+    // prefetched). Source/Resident page tables are prefetched into tables.
+    int32_t blkCol = -1, blkPage = 0;
+    int32_t srcCols = 0, resCols = 0;
+    TBuf<TPosition::VECCALC> keysBuffer, valuesBuffer, tagsBuffer, orderBuffer, ioBuffer, tableBuffer;
+    LocalTensor<int32_t> keys, values, tags, order, io, tables;
+    GlobalTensor<int32_t> sourceGm, residentGm;
 };
 
 }  // namespace

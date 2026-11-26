@@ -14,6 +14,7 @@ import torch
 from vllm.triton_utils import triton
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.host_pool import MappedHostTensor
 from vllm_ascend.ops.triton.hisparse import (
     gather_resident_rows_kernel,
@@ -39,6 +40,21 @@ def _load_resolver():
         hasattr(namespace, name) for name in ("hisparse_resolver_validate_scratch", "hisparse_resolve_residency")
     ):
         raise RuntimeError("HiSparse requires its compiled AscendC resolver. Rebuild vllm-ascend for this target.")
+    return namespace
+
+
+def _load_resolver_aicpu():
+    """Load the AICPU resolver entry, used on A3 to overlap with the AIV gather.
+
+    The AICPU and AIV are physically parallel compute units. Dispatching the
+    residency resolver to the AICPU lets the AIV run the Galther KV gather
+    concurrently, so the decode step time becomes max(Resolver, Galther)
+    instead of their sum. Falls back to the AIV resolver if the AICPU entry
+    is unavailable (e.g. older build) so correctness is preserved.
+    """
+    namespace = torch.ops._C_ascend
+    if not hasattr(namespace, "hisparse_resolve_residency_aicpu"):
+        return None
     return namespace
 
 
@@ -131,6 +147,10 @@ class HiSparseNPUOps:
         self.attention_capacity = attention_capacity
         self.attention_block_stride = attention_block_stride
         self.attention_lengths = attention_lengths
+        # On A3, dispatch the residency resolver to the AICPU so it overlaps
+        # with the AIV Galther gather (P1 masking). A5 keeps the AIV SIMT
+        # resolver which already has column-level parallelism.
+        self._resolver_aicpu = None if is_950() else _load_resolver_aicpu()
 
     def hisparse_resolve_residency(
         self,
@@ -256,10 +276,17 @@ class HiSparseNPUOps:
 
         During replay, external tensors remain owned by the runtime/workspace.
         Callers must destroy graphs before releasing or rebinding those owners.
+
+        On A3 the resolver is dispatched to the AICPU (see _load_resolver_aicpu)
+        so it runs on a physically parallel compute unit to the AIV that
+        executes the Galther gather, enabling Resolver/Galther overlap. The
+        AICPU op shares the same ABI (inputs/outputs/attrs) as the AIV op.
         """
         rows, topk = arguments["global_indices"].shape
         resolved = workspace.first_refs[: rows * topk].view(rows, topk)
-        workspace.native.hisparse_resolve_residency(
+        aicpu = self._resolver_aicpu
+        resolver = aicpu.hisparse_resolve_residency_aicpu if aicpu is not None else workspace.native.hisparse_resolve_residency
+        resolver(
             arguments["global_indices"],
             arguments["hot_block_table"],
             arguments["request_ids"],
