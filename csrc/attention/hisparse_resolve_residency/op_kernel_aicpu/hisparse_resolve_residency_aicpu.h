@@ -18,7 +18,7 @@
 #include "cpu_context.h"
 #include "cpu_kernel.h"
 #include "cpu_tensor.h"
-#include "aicpu_common.h"
+#include "../../common/op_kernel/aicpu_common.h"
 
 namespace aicpu {
 

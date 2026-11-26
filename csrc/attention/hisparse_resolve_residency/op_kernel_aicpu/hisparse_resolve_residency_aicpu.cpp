@@ -142,19 +142,29 @@ bool HisparseResolveResidencyAicpuCpuKernel::Prepare(CpuKernelContext &ctx)
     missMask_ = ctx.Output(10);
     stats_ = ctx.Output(11);
 
-    auto *shape = ctx.GetInputShape(0);
-    if (shape == nullptr) {
-        KERNEL_LOG_ERROR("HisparseResolveResidencyAicpu: input shape is null");
+    auto *logicalTensor = logical_;
+    if (logicalTensor == nullptr || logicalTensor->GetData() == nullptr) {
+        KERNEL_LOG_ERROR("HisparseResolveResidencyAicpu: logical input is null");
         return false;
     }
-    rows_ = int32_t(shape->GetOriginShape().GetDim(0));
-    topk_ = int32_t(shape->GetOriginShape().GetDim(1));
-    auto *tagShape = ctx.GetOutputShape(0);
+    auto logicalShape = logicalTensor->GetTensorShape();
+    if (logicalShape == nullptr) {
+        KERNEL_LOG_ERROR("HisparseResolveResidencyAicpu: logical shape is null");
+        return false;
+    }
+    rows_ = int32_t(logicalShape->GetDimSize(0));
+    topk_ = int32_t(logicalShape->GetDimSize(1));
+    auto *tagTensor = tags_;
+    if (tagTensor == nullptr || tagTensor->GetData() == nullptr) {
+        KERNEL_LOG_ERROR("HisparseResolveResidencyAicpu: tag output is null");
+        return false;
+    }
+    auto tagShape = tagTensor->GetTensorShape();
     if (tagShape == nullptr) {
-        KERNEL_LOG_ERROR("HisparseResolveResidencyAicpu: tag output shape is null");
+        KERNEL_LOG_ERROR("HisparseResolveResidencyAicpu: tag shape is null");
         return false;
     }
-    hot_ = int32_t(tagShape->GetOriginShape().GetDim(1));
+    hot_ = int32_t(tagShape->GetDimSize(1));
     hashSize_ = int32_t(d_.geometry[22]);
     return rows_ > 0 && topk_ > 0 && hot_ > 0 && hashSize_ > 0;
 }
@@ -416,32 +426,30 @@ uint32_t HisparseResolveResidencyAicpuCpuKernel::Compute(CpuKernelContext &ctx)
     d_.geometry[1] = topk_;
     d_.geometry[2] = hot_;
     d_.geometry[22] = hashSize_;
-    // Geometry indices 3..21, 23, 24 come from attributes.
-    auto getAttr = [&](const char *name, int64_t def) -> int64_t {
-        auto *a = ctx.GetAttr(name);
-        return a != nullptr ? a->GetInt() : def;
-    };
-    d_.geometry[3] = getAttr("hostRows", 0);
-    d_.geometry[4] = getAttr("logicalStride", 0);
-    d_.geometry[5] = getAttr("stateIndexCount", 0);
-    d_.geometry[6] = getAttr("tagRows", 0);
-    d_.geometry[7] = getAttr("sourceRows", 0);
-    d_.geometry[8] = getAttr("sourceColumns", 0);
-    d_.geometry[9] = getAttr("sourceStride", 0);
-    d_.geometry[10] = getAttr("sourceBlockSize", 0);
-    d_.geometry[11] = getAttr("residentRows", 0);
-    d_.geometry[12] = getAttr("residentColumns", 0);
-    d_.geometry[13] = getAttr("residentStride", 0);
-    d_.geometry[14] = getAttr("residentBlockSize", 0);
-    d_.geometry[15] = getAttr("residentNullBlock", 0);
-    d_.geometry[16] = getAttr("hotBlockSize", 0);
-    d_.geometry[17] = getAttr("hotTableStride", 0);
-    d_.geometry[18] = getAttr("attentionStride", 0);
-    d_.geometry[19] = getAttr("attentionBlockStride", 0);
-    d_.geometry[20] = getAttr("countsStride", 0);
-    d_.geometry[21] = getAttr("maxUnionRows", 0);
-    d_.geometry[23] = getAttr("attentionCapacity", 0);
-    d_.geometry[24] = getAttr("byteMissMask", 0);
+    // Geometry indices 3..21, 23, 24 come from attributes, matching the
+    // OP_ATTR_NAMES declared in the l0op adapter. GetAttrValueOpt mirrors
+    // the reference AICPU metadata op pattern (sparse_flash_mla_metadata).
+    GetAttrValueOpt(ctx, "hostRows", d_.geometry[3]);
+    GetAttrValueOpt(ctx, "logicalStride", d_.geometry[4]);
+    GetAttrValueOpt(ctx, "stateIndexCount", d_.geometry[5]);
+    GetAttrValueOpt(ctx, "tagRows", d_.geometry[6]);
+    GetAttrValueOpt(ctx, "sourceRows", d_.geometry[7]);
+    GetAttrValueOpt(ctx, "sourceColumns", d_.geometry[8]);
+    GetAttrValueOpt(ctx, "sourceStride", d_.geometry[9]);
+    GetAttrValueOpt(ctx, "sourceBlockSize", d_.geometry[10]);
+    GetAttrValueOpt(ctx, "residentRows", d_.geometry[11]);
+    GetAttrValueOpt(ctx, "residentColumns", d_.geometry[12]);
+    GetAttrValueOpt(ctx, "residentStride", d_.geometry[13]);
+    GetAttrValueOpt(ctx, "residentBlockSize", d_.geometry[14]);
+    GetAttrValueOpt(ctx, "residentNullBlock", d_.geometry[15]);
+    GetAttrValueOpt(ctx, "hotBlockSize", d_.geometry[16]);
+    GetAttrValueOpt(ctx, "hotTableStride", d_.geometry[17]);
+    GetAttrValueOpt(ctx, "attentionStride", d_.geometry[18]);
+    GetAttrValueOpt(ctx, "attentionBlockStride", d_.geometry[19]);
+    GetAttrValueOpt(ctx, "countsStride", d_.geometry[20]);
+    GetAttrValueOpt(ctx, "maxUnionRows", d_.geometry[21]);
+    GetAttrValueOpt(ctx, "attentionCapacity", d_.geometry[23]);
+    GetAttrValueOpt(ctx, "byteMissMask", d_.geometry[24]);
 
     Process();
     return 0;

@@ -3,8 +3,6 @@ add_op_to_compiled_list()
 if (BUILD_OPEN_PROJECT)
     target_sources(op_host_aclnn PRIVATE
         hisparse_resolve_residency_def.cpp
-        op_api/hisparse_resolve_residency_aicpu.cpp
-        op_api/aclnn_hisparse_resolve_residency_aicpu.cpp
     )
 endif()
 add_modules_sources(
