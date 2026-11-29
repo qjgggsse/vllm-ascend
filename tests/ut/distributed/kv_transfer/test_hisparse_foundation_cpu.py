@@ -764,8 +764,8 @@ def test_prefill_mask_is_reused_without_mutating_layer_topk(
         observed.append(logical.clone())
         return query
 
-    impl._try_c8_resident_prefill = resident_prefill
-    impl._attention_physical = lambda query, *args, **kwargs: query
+    monkeypatch.setattr(impl, "_try_c8_resident_prefill", resident_prefill)
+    monkeypatch.setattr(impl, "_attention_physical", lambda query, *args, **kwargs: query)
     query = torch.zeros((rows, 1, 4))
     logical = torch.arange(rows * 4, dtype=torch.int32).reshape(rows, 4)
     logical[0, 0] = -1
@@ -794,6 +794,76 @@ def test_prefill_mask_refreshes_for_new_batches_and_draft_owners(prefill_mask_bu
     assert draft.prefill_valid_token_mask.sum() == 4
     assert first.prefill_valid_token_mask.data_ptr() != second.prefill_valid_token_mask.data_ptr()
     assert second.prefill_valid_token_mask.data_ptr() != draft.prefill_valid_token_mask.data_ptr()
+
+
+@pytest.mark.parametrize("stride", [128, 256, 560])
+@pytest.mark.parametrize("resident", [None, (False, True), (True, False)])
+def test_resident_prefill_subpages_follow_request_order(stride, resident, monkeypatch):
+    from vllm.config import CUDAGraphMode
+    from vllm.v1.hisparse.runtime import PagedCacheView
+
+    raw = torch.empty((5 * stride + 128) * 656, dtype=torch.int8)
+    view = PagedCacheView.bind(
+        raw,
+        dtype=torch.int8,
+        row_width=656,
+        byte_offset=128 * 656,
+        block_stride=stride * 656,
+        num_blocks=5,
+        block_size=128,
+    )
+    impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+    impl.enable_sparse_sfa_c8 = True
+    impl.hisparse_cache = NS(
+        view=view,
+        runtime=NS(request_state_indices=torch.tensor([2, 0], dtype=torch.int32)),
+        all_context_pages_resident=False,
+        context_pages_resident_by_request=resident,
+        dummy_batch=False,
+        draft_layer=False,
+        block_table=torch.tensor([[3, 1], [1, 1], [2, 3]], dtype=torch.int32),
+    )
+    metadata = NS(
+        num_decodes=1,
+        num_decode_tokens=1,
+        num_actual_tokens=3,
+        num_reqs=2,
+        num_prefills=1,
+        hisparse_for_capture=False,
+    )
+    monkeypatch.setattr(sfa_hisparse, "get_forward_context", lambda: NS(cudagraph_runtime_mode=CUDAGraphMode.NONE))
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
+    observed = []
+
+    def attention(self, query, rope, caches, indices, meta, ends, lengths, *, block_table):
+        observed.append((caches[0], indices, ends, lengths, block_table))
+        return query
+
+    monkeypatch.setattr(sfa_hisparse.AscendSFAImpl, "_execute_sparse_flash_attention_process", attention)
+    query = torch.zeros((3, 1, 512))
+    logical = torch.tensor([[0, 129, -1], [0, 0, 1], [-1, -1, -1]], dtype=torch.int32)
+    result = impl._try_c8_resident_prefill(
+        query,
+        torch.zeros((3, 1, 64)),
+        logical,
+        metadata,
+        torch.tensor([1, 3]),
+        torch.tensor([100, 256]),
+    )
+    if resident != (False, True):
+        assert result is None and not observed
+        return
+    torch.testing.assert_close(result, query[:2])
+    storage, indices, ends, lengths, table = observed[0]
+    page_size = math.gcd(stride, 128)
+    assert storage.data_ptr() == view.cache.data_ptr()
+    assert storage.shape[1:3] == (page_size, 1)
+    assert storage.is_contiguous()
+    expected = torch.tensor([[3, 1]])[..., None] * (stride // page_size) + torch.arange(128 // page_size)
+    torch.testing.assert_close(table, expected.flatten(1).int())
+    torch.testing.assert_close(indices.squeeze(1), logical[:2])
+    torch.testing.assert_close(ends, torch.tensor([2]))
+    torch.testing.assert_close(lengths, torch.tensor([256]))
 
 
 def test_decode_metadata_does_not_allocate_prefill_mask(prefill_mask_builder):
@@ -983,3 +1053,48 @@ def test_c8_indexer_views_and_writes_preserve_neighboring_slab_bytes(
     scatter_indices = torch.stack((slots // spec.block_size, slots % spec.block_size), dim=-1)
     writer.write_cache(values, scales, slots, scatter_indices)
     torch.testing.assert_close(raw, expected, rtol=0, atol=0)
+
+
+def test_prefill_staging_hook_is_scoped_and_idempotent(monkeypatch):
+    from vllm.v1.hisparse.runtime import HiSparseRuntime
+
+    from vllm_ascend import utils
+    from vllm_ascend.hisparse.backend import _install_prefill_staging_hook
+
+    fallback = object()
+    calls = []
+    monkeypatch.setattr(HiSparseRuntime, "gather_prefill_cache", lambda *args: fallback)
+    device_type = utils.AscendDeviceType.A2
+    monkeypatch.setattr(utils, "get_ascend_device_type", lambda: device_type)
+
+    def stage(resident, host_ids, resident_ids, output, address, host_rows):
+        calls.append((resident, host_ids, resident_ids, address, host_rows))
+        output.fill_(17)
+
+    monkeypatch.setattr(torch.ops, "_C_ascend", NS(hisparse_stage_prefill=stage))
+    _install_prefill_staging_hook()
+    installed = HiSparseRuntime.gather_prefill_cache
+    _install_prefill_staging_hook()
+    assert HiSparseRuntime.gather_prefill_cache is installed
+    runtime = NS(
+        backend=AscendHiSparseBackend(),
+        cache_ops=NS(host_mapping=NS(address_of=lambda _: 123)),
+    )
+    cache = torch.zeros((2, 128, 656), dtype=torch.int8)
+    plan = NS(
+        block_size=128,
+        row_ids=torch.arange(256, dtype=torch.int32).view(1, -1),
+        gpu_row_ids=torch.full((1, 256), -1, dtype=torch.int32),
+    )
+    result = installed(runtime, cache, plan, cache)
+    assert result.shape == cache.shape
+    assert torch.all(result == 17)
+    assert calls[0][1] is plan.row_ids and calls[0][2] is plan.gpu_row_ids
+    assert calls[0][3:] == (123, 256)
+    assert installed(runtime, cache, plan, None) is fallback
+    assert installed(runtime, cache.bfloat16(), plan, cache) is fallback
+    device_type = utils.AscendDeviceType.A5
+    assert installed(runtime, cache, plan, cache) is fallback
+    runtime.backend = object()
+    assert installed(runtime, cache, plan, cache) is fallback
+    assert len(calls) == 1
