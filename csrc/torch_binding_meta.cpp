@@ -1801,6 +1801,7 @@ void npu_fused_quant_lightning_indexer_manage_meta(
 // Both cache operations mutate caller-owned output storage.
 void hisparse_stage_prefill_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&,
                                 const at::Tensor&, int64_t, int64_t) {}
+void hisparse_invalidate_sorted_meta(const at::Tensor&, const at::Tensor&, int64_t, int64_t) {}
 
 // hisparse_resolve_residency: fully in-place (all outputs are caller-owned
 // buffers annotated (a!) in the schema and the op returns nothing), so there
@@ -1983,6 +1984,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     // hisparse_resolve_residency mutates caller-owned buffers and returns no
     // values, so the meta registration is a no-op.
     ops.impl("hisparse_stage_prefill", &vllm_ascend::meta::hisparse_stage_prefill_meta);
+    ops.impl("hisparse_invalidate_sorted", &vllm_ascend::meta::hisparse_invalidate_sorted_meta);
     ops.impl("hisparse_resolve_residency", &vllm_ascend::meta::hisparse_resolve_residency_meta);
     // hisparse_resolve_residency_aicpu: AICPU variant, same no-op meta.
     ops.impl("hisparse_resolve_residency_aicpu", &vllm_ascend::meta::hisparse_resolve_residency_aicpu_meta);

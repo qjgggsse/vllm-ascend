@@ -31,6 +31,9 @@ _SORT_BUFFER_LIMIT_BYTES = 768 * 1024
 # Bound sequential writes per tile on the arch22 decode path.
 _BATCH_INVALIDATE_MAX_WRITES = 64
 _BATCH_INVALIDATE_TILE = 2048
+_SORTED_INVALIDATE_MAX_KEYS = 8192
+_SORTED_INVALIDATE_MAX_STATES = 1 << 20
+_SORTED_INVALIDATE_MAX_REGION = 32768
 _DENSE_RESOLVER_TOPK = 2048
 _DENSE_RESOLVER_HOT_ROWS = 4096
 _DENSE_RESOLVER_MAX_COLUMNS = 256
@@ -467,6 +470,14 @@ class HiSparseNPUOps:
                 multibuffer=False,
             )
             torch.sort(keys, out=(sorted_keys, order))
+            if (
+                not is_950()
+                and num_tokens <= _SORTED_INVALIDATE_MAX_KEYS
+                and num_state_rows < _SORTED_INVALIDATE_MAX_STATES
+                and region_stride <= _SORTED_INVALIDATE_MAX_REGION
+            ):
+                _load_resolver().hisparse_invalidate_sorted(group_table, sorted_keys, num_state_rows, region_stride)
+                return
             invalidate_written_slots_sorted[(groups, num_state_rows, hot_tiles)](
                 group_table,
                 sorted_keys,
