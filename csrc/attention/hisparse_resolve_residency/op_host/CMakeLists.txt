@@ -13,3 +13,8 @@ add_ops_compile_options(
     OP_NAME HisparseResolveResidency
     OPTIONS -Wno-deprecated-declarations --cce-auto-sync=off
 )
+# AICPU resolver path: builds the CpuKernel into the aicpu kernels so and
+# registers the aclnn entry for the independent-state parallel resolver.
+if (BUILD_WITH_INSTALLED_DEPENDENCY_CANN_PKG)
+    add_subdirectory(../op_kernel_aicpu ${CMAKE_CURRENT_BINARY_DIR}/op_kernel_aicpu)
+endif()

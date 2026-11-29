@@ -31,6 +31,10 @@ _SORT_BUFFER_LIMIT_BYTES = 768 * 1024
 # Bound sequential writes per tile on the arch22 decode path.
 _BATCH_INVALIDATE_MAX_WRITES = 64
 _BATCH_INVALIDATE_TILE = 2048
+_DENSE_RESOLVER_TOPK = 2048
+_DENSE_RESOLVER_HOT_ROWS = 4096
+_DENSE_RESOLVER_MAX_COLUMNS = 256
+_DENSE_RESOLVER_PAGE_ROWS = 128
 
 
 def _load_resolver():
@@ -39,6 +43,14 @@ def _load_resolver():
         hasattr(namespace, name) for name in ("hisparse_resolver_validate_scratch", "hisparse_resolve_residency")
     ):
         raise RuntimeError("HiSparse requires its compiled AscendC resolver. Rebuild vllm-ascend for this target.")
+    return namespace
+
+
+def _load_resolver_aicpu():
+    """Load the optional AICPU entry; older builds retain the AIV resolver."""
+    namespace = torch.ops._C_ascend
+    if not hasattr(namespace, "hisparse_resolve_residency_aicpu"):
+        return None
     return namespace
 
 
@@ -131,6 +143,9 @@ class HiSparseNPUOps:
         self.attention_capacity = attention_capacity
         self.attention_block_stride = attention_block_stride
         self.attention_lengths = attention_lengths
+        # Independent request states run in parallel on AICPU. The 950
+        # products retain the SIMT resolver.
+        self._resolver_aicpu = None if is_950() else _load_resolver_aicpu()
 
     def hisparse_resolve_residency(
         self,
@@ -256,10 +271,33 @@ class HiSparseNPUOps:
 
         During replay, external tensors remain owned by the runtime/workspace.
         Callers must destroy graphs before releasing or rebinding those owners.
+
+        Resolver and its dependent gather remain ordered on the same stream,
+        including when cache management uses the AICPU backend.
         """
         rows, topk = arguments["global_indices"].shape
         resolved = workspace.first_refs[: rows * topk].view(rows, topk)
-        workspace.native.hisparse_resolve_residency(
+        aicpu = self._resolver_aicpu
+        resolver = (
+            aicpu.hisparse_resolve_residency_aicpu if aicpu is not None else workspace.native.hisparse_resolve_residency
+        )
+        # The bounded dense-map AIV path avoids CPU launch/transfer overhead.
+        # Keep the existing generic backend fallback outside its supported geometry.
+        source = arguments["source_block_table"]
+        resident = arguments["resident_block_table"]
+        if (
+            not is_950()
+            and topk == _DENSE_RESOLVER_TOPK
+            and workspace.hot_size == _DENSE_RESOLVER_HOT_ROWS
+            and source is not None
+            and resident is not None
+            and 0 < source.shape[1] <= _DENSE_RESOLVER_MAX_COLUMNS
+            and resident.shape[1] == source.shape[1]
+            and arguments["source_block_size"] == arguments["resident_block_size"] == _DENSE_RESOLVER_PAGE_ROWS
+            and arguments["hot_cache"].shape[1] == _DENSE_RESOLVER_PAGE_ROWS
+        ):
+            resolver = workspace.native.hisparse_resolve_residency
+        resolver(
             arguments["global_indices"],
             arguments["hot_block_table"],
             arguments["request_ids"],
