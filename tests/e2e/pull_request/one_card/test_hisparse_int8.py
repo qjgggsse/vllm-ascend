@@ -23,6 +23,83 @@ def _require_arch22():
     import vllm_ascend.vllm_ascend_C  # type: ignore[import-not-found, import-untyped]  # noqa: F401
 
 
+@pytest.mark.parametrize("stride", [128, 560])
+def test_int8_resident_prefill_reads_strided_cache(stride, monkeypatch):
+    """Mixed batches can read resident prefill KV without staging the payload."""
+    from vllm.config import CUDAGraphMode
+    from vllm.v1.hisparse.runtime import PagedCacheView
+
+    from vllm_ascend.attention import sfa_hisparse
+
+    torch.manual_seed(79)
+    blocks, block, width, rows = 5, 128, 656, 7
+    nope = torch.randint(-127, 128, (blocks * block, 512), dtype=torch.int8)
+    rope = torch.randn(blocks * block, 64, dtype=torch.bfloat16)
+    scales = torch.rand(blocks * block, 4) * 0.02 + 0.001
+    raw = torch.full(((blocks * stride + block) * width,), 13, dtype=torch.int8, device="npu")
+    view = PagedCacheView.bind(
+        raw,
+        dtype=torch.int8,
+        row_width=width,
+        byte_offset=block * width,
+        block_stride=stride * width,
+        num_blocks=blocks,
+        block_size=block,
+    )
+    view.cache.copy_(pack_c8_components(nope, rope, scales).view(torch.int8).view(blocks, block, width))
+    resident = torch.tensor([[3, 1], [1, 2], [2, 4]], dtype=torch.int32)
+    impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+    impl.enable_sparse_sfa_c8 = True
+    impl.enable_sparse_sfa_turboquant = False
+    impl.is_kimi_k31 = False
+    impl.kv_lora_rank, impl.qk_rope_head_dim, impl.scale = 512, 64, 576**-0.5
+    impl.hisparse_cache = SimpleNamespace(
+        view=view,
+        block_table=resident.npu(),
+        dummy_batch=False,
+        draft_layer=False,
+        all_context_pages_resident=False,
+        context_pages_resident_by_request=(False, True, True),
+        runtime=SimpleNamespace(request_state_indices=torch.tensor([1, 2, 0], dtype=torch.int32, device="npu")),
+    )
+    metadata = SimpleNamespace(
+        num_decodes=1,
+        num_decode_tokens=1,
+        num_actual_tokens=rows + 1,
+        num_reqs=3,
+        num_prefills=2,
+        hisparse_for_capture=False,
+    )
+    monkeypatch.setattr(
+        sfa_hisparse, "get_forward_context", lambda: SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.NONE)
+    )
+    query = torch.randn(rows + 1, 4, 512, dtype=torch.bfloat16)
+    query_rope = torch.randn(rows + 1, 4, 64, dtype=torch.bfloat16)
+    logical = torch.full((rows + 1, 2048), -1, dtype=torch.int32)
+    physical = []
+    for row, (state, length) in enumerate([(2, 248), (2, 249), (2, 250), (0, 253), (0, 254), (0, 255), (0, 256)]):
+        selected = torch.arange(length)
+        selected[1] = 0  # Preserve duplicate multiplicity in Attention.
+        logical[row, :length] = selected
+        physical.append(resident[state, selected // block].long() * block + selected % block)
+    actual = impl._try_c8_resident_prefill(
+        query.npu(),
+        query_rope.npu(),
+        logical.npu(),
+        metadata,
+        torch.tensor([1, 4, 8], dtype=torch.int32, device="npu"),
+        torch.tensor([100, 250, 256], dtype=torch.int32, device="npu"),
+    )
+    assert actual is not None and actual.shape == (rows, 4, 512)
+    latent = (nope.float() * scales.repeat_interleave(128, dim=-1)).bfloat16().float()
+    keys = torch.cat((latent, rope.float()), dim=-1)
+    queries = torch.cat((query.float(), query_rope.float()), dim=-1)
+    expected = torch.stack(
+        [(queries[row] @ keys[ids].T * impl.scale).softmax(-1) @ latent[ids] for row, ids in enumerate(physical)]
+    )
+    torch.testing.assert_close(actual.float().cpu(), expected, atol=0.005, rtol=0.02)
+
+
 def test_int8_indexer_strided_store_and_selection():
     torch.manual_seed(29)
     pages, block, width, offset = 32, 128, 128, 256
@@ -74,7 +151,7 @@ def test_int8_indexer_strided_store_and_selection():
 
 @pytest.mark.parametrize("capture", [False, True])
 @pytest.mark.parametrize("clip_capacity", [False, True])
-def test_int8_resolver_refill_attention(capture, clip_capacity):
+def test_int8_resolver_refill_attention(capture, clip_capacity, monkeypatch):
     """Use the production compact resolver ABI all the way through C8 SFA."""
     from vllm.v1.hisparse.runtime import HiSparseRuntime
 
@@ -120,8 +197,9 @@ def test_int8_resolver_refill_attention(capture, clip_capacity):
     query_rope = torch.randn(rows, 4, 64, dtype=torch.bfloat16)
     q, qr = query.npu(), query_rope.npu()
     lengths = tuple(torch.empty(1, dtype=torch.int32, device="npu") for _ in range(2))
-    impl = SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64, scale=576**-0.5)
-    impl._c8_length_workspace = lambda: lengths
+    impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+    impl.kv_lora_rank, impl.qk_rope_head_dim, impl.scale = 512, 64, 576**-0.5
+    monkeypatch.setattr(impl, "_c8_length_workspace", lambda: lengths)
     runtime = HiSparseRuntime.__new__(HiSparseRuntime)
     runtime._host_cache, runtime.cache_ops = host, ops
     runtime.hot = SimpleNamespace(cache=cache, block_size=block, attention_block_stride=stride)
@@ -222,3 +300,54 @@ def test_int8_resolver_refill_attention(capture, clip_capacity):
         if graph is not None:
             graph.reset()
         mapping.close()
+
+
+@pytest.mark.parametrize("decodes", [0, 1])
+@pytest.mark.parametrize("padding", [0, 3])
+@pytest.mark.parametrize("context", [256, 2304])
+def test_int8_staged_prefill_attention(decodes, padding, context):
+    torch.manual_seed(310)
+    block, rows, heads, width = 128, 5, 4, 656
+    pages = context // block
+    blocks = 2 * pages + 1
+    nope = torch.randint(-127, 128, (blocks * block, 512), dtype=torch.int8)
+    rope = torch.randn(blocks * block, 64, dtype=torch.bfloat16)
+    scales = torch.rand(blocks * block, 4) * 0.02 + 0.001
+    cache = pack_c8_components(nope, rope, scales).view(torch.int8).reshape(blocks, block, width).npu()
+    table = torch.stack((torch.arange(pages, 0, -1), torch.arange(pages + 1, blocks))).int()
+    query = torch.randn(rows + padding, heads, 512, dtype=torch.bfloat16)
+    query_rope = torch.randn(rows + padding, heads, 64, dtype=torch.bfloat16)
+    logical = torch.full((rows + padding, 2048), -1, dtype=torch.int32)
+    physical = []
+    for row, (req, length) in enumerate(
+        [(0, context - 1), (0, context), (1, context - 2), (1, context - 1), (1, context)]
+    ):
+        selected = torch.randperm(length)[: min(2048, length)]
+        selected[1] = selected[0]
+        logical[row, : selected.numel()] = selected.int()
+        physical.append(table[req, selected // block].long() * block + selected % block)
+    impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+    impl.enable_sparse_sfa_c8 = True
+    impl.enable_sparse_sfa_turboquant = False
+    impl.is_kimi_k31 = False
+    impl.kv_lora_rank, impl.qk_rope_head_dim, impl.scale = 512, 64, 576**-0.5
+    meta = SimpleNamespace(num_decodes=decodes, num_decode_tokens=decodes, num_actual_tokens=rows + decodes)
+    ends = ([decodes] if decodes else []) + [decodes + 2, decodes + 5]
+    lengths = ([100] if decodes else []) + [context, context]
+    actual = impl._c8_paged_prefill(
+        query.npu(),
+        query_rope.npu(),
+        cache,
+        table.npu(),
+        logical.npu(),
+        meta,
+        torch.tensor(ends, dtype=torch.int32, device="npu"),
+        torch.tensor(lengths, dtype=torch.int32, device="npu"),
+    )
+    latent = (nope.float() * scales.repeat_interleave(128, dim=-1)).bfloat16().float()
+    keys = torch.cat((latent, rope.float()), dim=-1)
+    queries = torch.cat((query.float(), query_rope.float()), dim=-1)
+    expected = torch.stack(
+        [(queries[row] @ keys[ids].T * impl.scale).softmax(-1) @ latent[ids] for row, ids in enumerate(physical)]
+    )
+    torch.testing.assert_close(actual.float().cpu(), expected, atol=0.005, rtol=0.02)
