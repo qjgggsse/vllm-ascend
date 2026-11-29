@@ -101,6 +101,12 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfoPtr);
     uint64_t platformUbBytes = 0;
     ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, platformUbBytes);
+    // arch22 assigns independent request groups round-robin to AIV cores.
+    const uint32_t aivNum = ascendcPlatform.GetCoreNumAiv();
+    OP_CHECK_IF(aivNum == 0,
+                OP_LOGE(context->GetNodeName(), "No AIV cores available."),
+                return ge::GRAPH_FAILED);
+    const uint32_t coreNum = aivNum;
     // The arch22 def registers the same tiling for ascend910b/ascend910_93;
     // those builds dispatch the scalar-UB resolver instead of the A5 SIMT
     // kernel, so the UB budget and hash capacity follow the arch22 formulas.
@@ -229,11 +235,13 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     tiling.set_attentionStride(*attentionStride);
     tiling.set_countsStride(*countsStride);
     tiling.set_byteMissMask(*byteMissMask);
+    tiling.set_coreNum(coreNum);
 
     tiling.SaveToBuffer(rawTiling->GetData(), rawTiling->GetCapacity());
     rawTiling->SetDataSize(tiling.GetDataSize());
 
-    context->SetBlockDim(static_cast<uint32_t>(rows));
+    context->SetBlockDim(arch22 ? coreNum : static_cast<uint32_t>(rows));
+    context->SetTilingKey(0);
     workspace[0] = 0;
     return ge::GRAPH_SUCCESS;
 }
