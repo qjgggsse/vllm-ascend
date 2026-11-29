@@ -644,14 +644,19 @@ class AscendHiSparseImpl(AscendSFAImpl):
             or query_rope is None
             or num_prefill_tokens <= 0
             or metadata.num_reqs != num_decodes + metadata.num_prefills
-            or not (query.shape[0] == logical_topk.shape[0] == num_prefill_tokens)
+            or query.shape[0] != logical_topk.shape[0]
+            or query.shape[0] < num_prefill_tokens
         ):
             return None
         cache = self.hisparse_cache
         view = cache.view
         state_indices = cache.runtime.request_state_indices
+        prefill_resident = cache.all_context_pages_resident
+        resident_by_request = getattr(cache, "context_pages_resident_by_request", None)
+        if resident_by_request is not None and len(resident_by_request) == metadata.num_reqs:
+            prefill_resident = all(resident_by_request[num_decodes:])
         if (
-            not cache.all_context_pages_resident
+            not prefill_resident
             or cache.dummy_batch
             or cache.draft_layer
             or view is None
@@ -668,35 +673,47 @@ class AscendHiSparseImpl(AscendSFAImpl):
         ):
             return None
 
-        # Read the exact layer's live Resident table after the connector updates
-        # it. The dense HMA alias includes gaps, so scale only its physical pages.
-        page_stride, remainder = divmod(view.attention_block_stride, view.block_size)
-        storage = view.attention_cache
-        if (
-            remainder
-            or page_stride < 1
-            or not storage.is_contiguous()
-            or view.cache.stride(0) != view.attention_block_stride * view.cache.stride(1)
-            or storage.size(0) <= (view.cache.size(0) - 1) * page_stride
-        ):
+        from vllm_ascend.hisparse.c8 import c8_storage_view
+
+        # HMA pages may be whole rows, but not whole logical pages, apart.
+        # A common subpage preserves the native paged Attention path without
+        # copying payload or changing the allocator's physical stride.
+        page_size = math.gcd(view.attention_block_stride, view.block_size)
+        if page_size % 16:
             return None
+        storage, _, _, _ = c8_storage_view(view.cache)
+        storage = storage.view(-1, page_size, storage.shape[-1])
         table = cache.block_table.index_select(0, state_indices[num_decodes : metadata.num_reqs].to(torch.long))
-        table.clamp_min_(0).mul_(page_stride)
+        table = table.clamp_min(0) * (view.attention_block_stride // page_size)
+        subpages = view.block_size // page_size
+        if subpages > 1:
+            offsets = torch.arange(subpages, dtype=table.dtype, device=table.device)
+            table = (table[..., None] + offsets).flatten(1)
+        output = self._c8_paged_prefill(
+            query, query_rope, storage, table, logical_topk, metadata, query_ends, key_lengths
+        )
+        logger.info_once("[hisparse] Resident paged Prefill active: mixed=%s", bool(num_decodes), scope="process")
+        return output
+
+    def _c8_paged_prefill(self, query, query_rope, cache, table, logical_topk, metadata, query_ends, key_lengths):
+        # Resident and staged pages share the native paged Attention interface.
+        # Keep request boundaries instead of expanding the page table per token.
+        num_decodes = metadata.num_decodes
+        num_decode_tokens = metadata.num_decode_tokens
+        rows = metadata.num_actual_tokens - num_decode_tokens
         if num_decodes:
             query_ends = query_ends[num_decodes:] - num_decode_tokens
             key_lengths = key_lengths[num_decodes:]
-        output = super()._execute_sparse_flash_attention_process(
-            query,
-            query_rope,
-            (storage.unsqueeze(2),),
-            logical_topk.unsqueeze(1),
+        return super()._execute_sparse_flash_attention_process(
+            query[:rows],
+            query_rope[:rows],
+            (cache.unsqueeze(2),),
+            logical_topk[:rows].unsqueeze(1),
             metadata,
             query_ends,
             key_lengths,
             block_table=table,
         )
-        logger.info_once("[hisparse] Resident paged Prefill active: mixed=%s", bool(num_decodes), scope="process")
-        return output
 
     def _execute_sparse_flash_attention_process(
         self,
@@ -761,13 +778,25 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     self.index_group_index, host, metadata
                 )
                 selected = logical[num_decode:]
-                nonnegative = selected.clamp_min(0)
-                block_ids = nonnegative.to(torch.int64) // metadata.block_size
-                request_tables = staged_table[req_ids.to(torch.int64)]
-                physical = torch.gather(request_tables, 1, block_ids) * metadata.block_size
-                physical = physical + nonnegative % metadata.block_size
-                physical = physical.masked_fill(selected < 0, -1).to(torch.int32)
-                prefill_output = self._attention_physical(query, query_rope, staged, physical)
+                if self.enable_sparse_sfa_c8 and query_rope is not None:
+                    prefill_output = self._c8_paged_prefill(
+                        query,
+                        query_rope,
+                        staged,
+                        staged_table,
+                        selected,
+                        metadata,
+                        actual_seq_lengths_query,
+                        actual_seq_lengths_key,
+                    )
+                else:
+                    nonnegative = selected.clamp_min(0)
+                    block_ids = nonnegative.to(torch.int64) // metadata.block_size
+                    request_tables = staged_table[req_ids.to(torch.int64)]
+                    physical = torch.gather(request_tables, 1, block_ids) * metadata.block_size
+                    physical = physical + nonnegative % metadata.block_size
+                    physical = physical.masked_fill(selected < 0, -1).to(torch.int32)
+                    prefill_output = self._attention_physical(query, query_rope, staged, physical)
             outputs.append(prefill_output)
         if not outputs:
             return torch.zeros_like(ql_nope)

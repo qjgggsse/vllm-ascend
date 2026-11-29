@@ -7,6 +7,7 @@ from __future__ import annotations
 import importlib
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import wraps
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -31,6 +32,61 @@ def initialize_worker_dma(worker) -> None:
             if slots.dtype == torch.int32:
                 staging.slots = torch.empty(staging.slots.shape, dtype=slots.dtype, device="cpu", pin_memory=True)
     worker._ascend_recycled_invalidator = RecycledGroupInvalidator.bind(worker)
+
+
+def _install_prefill_staging_hook() -> None:
+    """Fuse staging until Core exposes a backend hook for mixed resident/Host rows.
+
+    Remove this adaptation once gather_prefill_cache delegates to the backend.
+    Installation happens only when an Ascend HiSparse backend is activated.
+    """
+    from vllm.v1.hisparse.runtime import HiSparseRuntime
+
+    from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
+
+    packed_c8_bytes = 656
+    min_staged_rows = 256
+    original = HiSparseRuntime.gather_prefill_cache
+    if getattr(original, "_ascend_fused_staging", False):
+        return
+
+    @wraps(original)
+    def gather(runtime, kv_cache, plan, resident_cache=None):
+        if (
+            isinstance(runtime.backend, AscendHiSparseBackend)
+            and get_ascend_device_type() in (AscendDeviceType.A2, AscendDeviceType.A3)
+            and kv_cache.dtype == torch.int8
+            and kv_cache.shape[-1] == packed_c8_bytes
+            and resident_cache is not None
+            and resident_cache.dtype == kv_cache.dtype
+            and resident_cache.ndim == 3
+            and resident_cache.shape[-1] == packed_c8_bytes
+            and plan.gpu_row_ids is not None
+            and kv_cache.shape[1] == plan.block_size == resident_cache.shape[1]
+            and plan.row_ids.is_contiguous()
+            and plan.gpu_row_ids.is_contiguous()
+            # Retain Core's staging allocation floor for small prefill plans.
+            and plan.row_ids.numel() >= min_staged_rows
+        ):
+            rows = plan.row_ids.numel()
+            staged = torch.empty(
+                (rows // plan.block_size, plan.block_size, kv_cache.shape[-1]),
+                dtype=kv_cache.dtype,
+                device=resident_cache.device,
+            )
+            torch.ops._C_ascend.hisparse_stage_prefill(
+                resident_cache,
+                plan.row_ids,
+                plan.gpu_row_ids,
+                staged,
+                runtime.cache_ops.host_mapping.address_of(kv_cache),
+                kv_cache.numel() // kv_cache.shape[-1],
+            )
+            return staged
+        return original(runtime, kv_cache, plan, resident_cache)
+
+    gather.__dict__["_ascend_fused_staging"] = True
+    HiSparseRuntime.gather_prefill_cache = gather
 
 
 def _allocate_resolver_workspace(runtime: HiSparseRuntime):
@@ -128,6 +184,7 @@ class AscendHiSparseBackend(HiSparseBackend):
             if not hasattr(torch.ops._C_ascend, "swap_blocks_batch"):
                 raise RuntimeError("Ascend HiSparse requires the Ascend swap_blocks_batch operator.")
         _load_resolver()
+        _install_prefill_staging_hook()
 
     def pin_tensor(self, tensor: torch.Tensor) -> None:
         from vllm_ascend.hisparse.host_pool import MappedHostTensor
