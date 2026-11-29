@@ -8,8 +8,8 @@
 
 namespace optiling {
 
-// One resolve-only launch serves the HiSparse native kernel on every SoC
-// (invalidation runs as a shared Triton kernel).
+// One resolve-only launch serves the HiSparse native kernel on every SoC.
+// Invalidation uses separate cache-operation entry points.
 
 BEGIN_TILING_DATA_DEF(HisparseResolveResidencyTilingData)
 TILING_DATA_FIELD_DEF(uint64_t, rows);
@@ -38,6 +38,9 @@ TILING_DATA_FIELD_DEF(uint64_t, hashSize);
 TILING_DATA_FIELD_DEF(uint64_t, attentionCapacity);
 TILING_DATA_FIELD_DEF(uint64_t, byteMissMask);
 TILING_DATA_FIELD_DEF(uint32_t, ubBytes);
+// arch22 distributes independent request groups round-robin across AIV cores.
+// Each group owns a distinct cache state and runs on one core.
+TILING_DATA_FIELD_DEF(uint32_t, coreNum);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(HisparseResolveResidency, HisparseResolveResidencyTilingData)
