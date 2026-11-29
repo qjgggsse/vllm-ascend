@@ -8,6 +8,7 @@
 // request groups are distributed over the available AIV cores. Stats accumulate
 // in the adapter; invalidation uses separate cache-operation entry points.
 #include "arch22/hisparse_resolver_kernel.h"
+#include "arch22/hisparse_dense_resolver.h"
 
 extern "C" __global__ __aicore__ void hisparse_resolve_residency(
     GM_ADDR logical,
@@ -80,8 +81,16 @@ extern "C" __global__ __aicore__ void hisparse_resolve_residency(
     descriptor.geometry[24] = tilingData.byteMissMask;
     descriptor.geometry[25] = tilingData.coreNum;
     AscendC::TPipe pipe;
-    Resolver resolver(descriptor, pipe);
-    resolver.Process();
+    if (TILING_KEY_IS(1)) {
+        // The dense geometry fits its int16 LRU partition in one int32
+        // Attention row. Publication overwrites that row after the UB load.
+        descriptor.pointers[19] = reinterpret_cast<uintptr_t>(attention);
+        vllm_ascend::hisparse::dense_resolver::DenseResolver resolver(descriptor, pipe);
+        resolver.Process();
+    } else if (TILING_KEY_IS(0)) {
+        Resolver resolver(descriptor, pipe);
+        resolver.Process();
+    }
 }
 
 #else

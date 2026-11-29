@@ -63,4 +63,12 @@ constexpr uint64_t resolver_arch22_hash_capacity(uint64_t hot, uint64_t union_ro
     const uint64_t max_hash_size = (available_words - fixed_words) / 2;
     return hash_size < max_hash_size ? hash_size : max_hash_size;
 }
+// Dense-map specialization: dictionary, per-token values, compact tags,
+// union/LRU staging and two IO tiles. The bound includes descriptor reserve.
+constexpr uint64_t resolver_arch22_dense_scratch_bytes(uint64_t hot, uint64_t source_columns) {
+    const uint64_t order_bytes = hot * sizeof(int16_t) > 18432 ? hot * sizeof(int16_t) : 18432;
+    return 1280 * sizeof(int32_t) + source_columns * 128 * sizeof(int32_t) +
+           hot * sizeof(int16_t) + order_bytes + 512 * sizeof(int32_t) + kResolverDescriptorBytes;
+}
+
 }  // namespace vllm_ascend::hisparse
