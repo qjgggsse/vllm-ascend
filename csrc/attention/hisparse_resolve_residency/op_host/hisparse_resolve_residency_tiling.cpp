@@ -241,7 +241,18 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     rawTiling->SetDataSize(tiling.GetDataSize());
 
     context->SetBlockDim(arch22 ? coreNum : static_cast<uint32_t>(rows));
-    context->SetTilingKey(0);
+    // Keep generic and SIMT behavior outside the validated dense-map geometry.
+    const bool denseMap = arch22 && topk == 2048 && hot == 4096 &&
+        attention != nullptr && attention->GetOriginShape().GetDimNum() == 2 &&
+        attention->GetOriginShape().GetDim(0) >= rows && attention->GetOriginShape().GetDim(1) >= topk &&
+        source != nullptr && resident != nullptr &&
+        source->GetOriginShape().GetDim(0) >=
+            (states ? states->GetOriginShape().GetDim(0) : tagShape.GetDim(0)) &&
+        source->GetOriginShape().GetDim(1) > 0 && source->GetOriginShape().GetDim(1) <= 256 &&
+        resident->GetOriginShape().GetDim(1) == source->GetOriginShape().GetDim(1) &&
+        *sourceBlockSize == 128 && *residentBlockSize == 128 && *hotBlockSize == 128 &&
+        resolver_arch22_dense_scratch_bytes(hot, source->GetOriginShape().GetDim(1)) <= ubBudget;
+    context->SetTilingKey(denseMap ? 1 : 0);
     workspace[0] = 0;
     return ge::GRAPH_SUCCESS;
 }
