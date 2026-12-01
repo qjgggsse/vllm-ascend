@@ -2,13 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """HiSparse NPU cache operations and fixed resolver workspaces.
 
-Decode planning and payload copies stay on the NPU, including during ACL graph
-replay. Workspaces are owned by the bound cache operations.
+Decode planning and payload copies are ordered on the resolver stream,
+including during ACL graph replay. Workspaces belong to bound cache operations.
 """
 
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 
 import torch
 from vllm.triton_utils import triton
@@ -140,12 +141,14 @@ class HiSparseNPUOps:
         attention_capacity: int = 0,
         attention_block_stride: int | None = None,
         attention_lengths: tuple[torch.Tensor, torch.Tensor] | None = None,
+        host_resolver: Callable[..., None] | None = None,
     ) -> None:
         self.host_mapping = host_mapping
         self.workspace = workspace
         self.attention_capacity = attention_capacity
         self.attention_block_stride = attention_block_stride
         self.attention_lengths = attention_lengths
+        self.host_resolver = host_resolver
         # Independent request states run in parallel on AICPU. The 950
         # products retain the SIMT resolver.
         self._resolver_aicpu = None if is_950() else _load_resolver_aicpu()
@@ -300,6 +303,8 @@ class HiSparseNPUOps:
             and arguments["hot_cache"].shape[1] == _DENSE_RESOLVER_PAGE_ROWS
         ):
             resolver = workspace.native.hisparse_resolve_residency
+        if self.host_resolver is not None:
+            resolver = self.host_resolver
         resolver(
             arguments["global_indices"],
             arguments["hot_block_table"],

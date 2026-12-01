@@ -117,6 +117,28 @@ set(CMAKE_REQUIRED_INCLUDES ${ASCEND_HOME_PATH}/include)
 set(CMAKE_REQUIRED_LIBRARIES ascendcl)
 set(CMAKE_REQUIRED_LINK_OPTIONS "-L${ASCEND_HOME_PATH}/lib64")
 
+# Optional Host planning needs replay-safe callback lifetime support. Detect
+# APIs rather than tying this backend to a product name or CANN version.
+check_cxx_source_compiles("
+  #include <acl/acl_rt.h>
+  int main() {
+    aclmdlRICaptureStatus status = ACL_MODEL_RI_CAPTURE_STATUS_NONE;
+    aclmdlRI model = nullptr;
+    return aclmdlRICaptureGetInfo(nullptr, &status, &model) +
+           aclmdlRIDestroyRegisterCallback(model, nullptr, nullptr) +
+           aclrtLaunchHostFunc(nullptr, nullptr, nullptr);
+  }
+" HAVE_HISPARSE_HOST_CALLBACK)
+if(HAVE_HISPARSE_HOST_CALLBACK)
+  target_compile_definitions(vllm_ascend_C PRIVATE CANN_HISPARSE_HOST_CALLBACK)
+  if(NOT OpenMP_CXX_FOUND)
+    find_package(OpenMP QUIET)
+    if(OpenMP_CXX_FOUND)
+      target_link_libraries(vllm_ascend_C PRIVATE OpenMP::OpenMP_CXX)
+    endif()
+  endif()
+endif()
+
 # Keep builds on older CANN versions working; endpoint selection must fail
 # explicitly if the installed CANN lacks the user-to-physical conversion.
 check_cxx_source_compiles("
