@@ -1364,6 +1364,31 @@ class DenseResolver {
       Publish(true);
   }
 
+  // Schedule independent request groups round-robin over the available
+  // AIV cores. Each group retains one writer for its Hot/LRU cache state.
+  __aicore__ inline void Process() {
+    int32_t validRows = rows;
+    if (d.pointers[18]) {
+      validRows = Read<int32_t>(d.pointers[18]);
+      validRows = validRows < 0 ? 0 : (validRows > rows ? rows : validRows);
+    }
+    const int32_t blockIdx = GetBlockIdx();
+    const int32_t coreNum = int32_t(GetBlockNum());
+    const bool parallel = coreNum > 1;
+    int32_t groupIdx = 0;
+    int32_t row = 0;
+    while (row < rows) {
+      int32_t groupStart = row;
+      int32_t groupEnd = row + 1;
+      while (d.pointers[1] && groupEnd < validRows && Request(groupEnd) == Request(groupStart)) ++groupEnd;
+      if (!parallel || groupIdx % coreNum == blockIdx) {
+        ProcessGroup(groupStart, groupEnd, validRows);
+      }
+      row = groupEnd;
+      ++groupIdx;
+    }
+  }
+
   __aicore__ inline void LoadTranslations(int32_t row, int32_t base, int32_t count) {
     GlobalTensor<int32_t> device, host;
     device.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(d.pointers[8]));
