@@ -827,6 +827,176 @@ class DenseResolver {
     }
   }
 
+  __aicore__ inline void LoadCanonicalTags() {
+    auto host = order;
+    auto page = order[kTile];
+    auto hash = order[2 * kTile];
+    auto work = order[3 * kTile];
+    auto found = order[4 * kTile];
+    auto result = order[5 * kTile];
+    auto aux = order[6 * kTile];
+    auto zero = order[7 * kTile];
+    auto minus = order[8 * kTile];
+    auto mask = order[9 * kTile].ReinterpretCast<uint8_t>();
+    auto active = mask[32];
+    auto empty = mask[64];
+    GlobalTensor<int32_t> gmTags;
+    gmTags.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(d.pointers[6]));
+    Sync<HardEvent::S_V>();
+    Duplicate(zero, int32_t(0), kTile);
+    Duplicate(minus, int32_t(-1), kTile);
+    for (int32_t base = 0; base < hot; base += kTile) {
+      Sync<HardEvent::V_MTE2>();
+      DataCopyPad(host, gmTags[int64_t(state) * hot + base], DataCopyExtParams{1, kTile * 4, 0, 0, 0},
+                  DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+      Sync<HardEvent::MTE2_V>();
+      Duplicate(result, int32_t(-1), kTile);
+      Cast(work.ReinterpretCast<float>(), host, RoundMode::CAST_NONE, kTile);
+      ShiftRight(page.ReinterpretCast<uint32_t>(), host.ReinterpretCast<uint32_t>(), uint32_t(7), kTile);
+      PipeBarrier<PIPE_V>();
+      CompareScalar(active, work.ReinterpretCast<float>(), 0.0f, CMPMODE::GE, kTile);
+      Muls(hash, page, int32_t(2654435761U), kTile);
+      PipeBarrier<PIPE_V>();
+      ShiftLeft(hash.ReinterpretCast<uint32_t>(), hash.ReinterpretCast<uint32_t>(), uint32_t(23), kTile);
+      PipeBarrier<PIPE_V>();
+      ShiftRight(hash.ReinterpretCast<uint32_t>(), hash.ReinterpretCast<uint32_t>(), uint32_t(23), kTile);
+      PipeBarrier<PIPE_V>();
+      for (int32_t probe = 0; probe < 8; ++probe) {
+        ShiftLeft(work.ReinterpretCast<uint32_t>(), hash.ReinterpretCast<uint32_t>(), uint32_t(2), kTile);
+        PipeBarrier<PIPE_V>();
+        Gather(found, keys, work.ReinterpretCast<uint32_t>(), 0, uint32_t(kTile));
+        PipeBarrier<PIPE_V>();
+        Sub(work, found, page, kTile);
+        PipeBarrier<PIPE_V>();
+        Cast(work.ReinterpretCast<float>(), work, RoundMode::CAST_NONE, kTile);
+        PipeBarrier<PIPE_V>();
+        CompareScalar(mask, work.ReinterpretCast<float>(), 0.0f, CMPMODE::EQ, kTile);
+        Cast(work.ReinterpretCast<float>(), found, RoundMode::CAST_NONE, kTile);
+        PipeBarrier<PIPE_V>();
+        And(mask.ReinterpretCast<uint16_t>(), mask.ReinterpretCast<uint16_t>(), active.ReinterpretCast<uint16_t>(),
+            kTile / 16);
+        CompareScalar(empty, work.ReinterpretCast<float>(), -1.0f, CMPMODE::EQ, kTile);
+        PipeBarrier<PIPE_V>();
+        Select(result.ReinterpretCast<float>(), mask, hash.ReinterpretCast<float>(), result.ReinterpretCast<float>(),
+               SELMODE::VSEL_TENSOR_TENSOR_MODE, kTile);
+        Or(mask.ReinterpretCast<uint16_t>(), mask.ReinterpretCast<uint16_t>(), empty.ReinterpretCast<uint16_t>(),
+           kTile / 16);
+        PipeBarrier<PIPE_V>();
+        Not(mask.ReinterpretCast<uint16_t>(), mask.ReinterpretCast<uint16_t>(), kTile / 16);
+        PipeBarrier<PIPE_V>();
+        And(active.ReinterpretCast<uint16_t>(), active.ReinterpretCast<uint16_t>(), mask.ReinterpretCast<uint16_t>(),
+            kTile / 16);
+        Adds(hash, hash, int32_t(1), kTile);
+        PipeBarrier<PIPE_V>();
+        ShiftLeft(hash.ReinterpretCast<uint32_t>(), hash.ReinterpretCast<uint32_t>(), uint32_t(23), kTile);
+        PipeBarrier<PIPE_V>();
+        ShiftRight(hash.ReinterpretCast<uint32_t>(), hash.ReinterpretCast<uint32_t>(), uint32_t(23), kTile);
+        PipeBarrier<PIPE_V>();
+        uint64_t pending = 0;
+        GatherMask(work, hash, active.ReinterpretCast<uint32_t>(), true, uint32_t(kTile), GatherMaskParams{1, 1, 8, 8},
+                   pending);
+        Sync<HardEvent::V_S>();
+        if (!pending) break;
+        Sync<HardEvent::S_V>();
+      }
+      CreateVecIndex(aux, int32_t(0), uint32_t(kTile));
+      PipeBarrier<PIPE_V>();
+      uint64_t pending = 0;
+      GatherMask(work, aux, active.ReinterpretCast<uint32_t>(), true, uint32_t(kTile), GatherMaskParams{1, 1, 8, 8},
+                 pending);
+      Sync<HardEvent::V_S>();
+      for (int32_t j = 0; j < int32_t(pending); ++j) {
+        const int32_t i = work.GetValue(j), p = page.GetValue(i);
+        int32_t h = (uint32_t(p) * 2654435761U) & 511;
+        for (int32_t probe = 0; probe < 512; ++probe) {
+          if (keys.GetValue(h) == p) {
+            result.SetValue(i, h);
+            break;
+          }
+          if (keys.GetValue(h) == -1) break;
+          h = (h + 1) & 511;
+        }
+      }
+      Sync<HardEvent::S_V>();
+      Cast(work.ReinterpretCast<float>(), result, RoundMode::CAST_NONE, kTile);
+      Max(aux, result, zero, kTile);
+      PipeBarrier<PIPE_V>();
+      CompareScalar(mask, work.ReinterpretCast<float>(), 0.0f, CMPMODE::GE, kTile);
+      ShiftLeft(aux.ReinterpretCast<uint32_t>(), aux.ReinterpretCast<uint32_t>(), uint32_t(2), kTile);
+      PipeBarrier<PIPE_V>();
+      Gather(result, keys[512], aux.ReinterpretCast<uint32_t>(), 0, uint32_t(kTile));
+      ShiftLeft(page.ReinterpretCast<uint32_t>(), page.ReinterpretCast<uint32_t>(), uint32_t(7), kTile);
+      PipeBarrier<PIPE_V>();
+      ShiftLeft(result.ReinterpretCast<uint32_t>(), result.ReinterpretCast<uint32_t>(), uint32_t(7), kTile);
+      Sub(aux, host, page, kTile);
+      PipeBarrier<PIPE_V>();
+      Add(result, result, aux, kTile);
+      PipeBarrier<PIPE_V>();
+      Select(result.ReinterpretCast<float>(), mask, result.ReinterpretCast<float>(), minus.ReinterpretCast<float>(),
+             SELMODE::VSEL_TENSOR_TENSOR_MODE, kTile);
+      PipeBarrier<PIPE_V>();
+      Cast(work.ReinterpretCast<float>(), result, RoundMode::CAST_NONE, kTile);
+      PipeBarrier<PIPE_V>();
+      Cast(tags[base], work.ReinterpretCast<float>(), RoundMode::CAST_RINT, kTile);
+      PipeBarrier<PIPE_V>();
+    }
+    Sync<HardEvent::V_S>();
+  }
+
+  __aicore__ inline void PublishCanonicalTags() {
+    auto original = order;
+    auto converted = order[kTile];
+    auto canonical = order[2 * kTile];
+    auto column = order[3 * kTile];
+    auto output = order[4 * kTile];
+    auto offsets = order[5 * kTile];
+    auto zero = order[6 * kTile];
+    auto mask = order[7 * kTile].ReinterpretCast<uint8_t>();
+    auto pages = order[4096];
+    GlobalTensor<int32_t> gmTags, source;
+    gmTags.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(d.pointers[6]));
+    source.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(d.pointers[3]));
+    Sync<HardEvent::S_V>();
+    Duplicate(zero, int32_t(0), kTile);
+    Sync<HardEvent::V_MTE2>();
+    DataCopyPad(pages, source[int64_t(request) * d.geometry[9]],
+                DataCopyExtParams{1, uint32_t(d.geometry[8] * 4), 0, 0, 0},
+                DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+    Sync<HardEvent::MTE2_V>();
+    for (int32_t base = 0; base < hot; base += kTile) {
+      Sync<HardEvent::V_MTE2>();
+      DataCopyPad(original, gmTags[int64_t(state) * hot + base], DataCopyExtParams{1, kTile * 4, 0, 0, 0},
+                  DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+      Sync<HardEvent::MTE2_V>();
+      Cast(converted.ReinterpretCast<float>(), tags[base], RoundMode::CAST_NONE, kTile);
+      PipeBarrier<PIPE_V>();
+      CompareScalar(mask, converted.ReinterpretCast<float>(), 0.0f, CMPMODE::GE, kTile);
+      Cast(canonical, converted.ReinterpretCast<float>(), RoundMode::CAST_RINT, kTile);
+      PipeBarrier<PIPE_V>();
+      Max(canonical, canonical, zero, kTile);
+      PipeBarrier<PIPE_V>();
+      ShiftRight(column.ReinterpretCast<uint32_t>(), canonical.ReinterpretCast<uint32_t>(), uint32_t(7), kTile);
+      PipeBarrier<PIPE_V>();
+      ShiftLeft(offsets.ReinterpretCast<uint32_t>(), column.ReinterpretCast<uint32_t>(), uint32_t(2), kTile);
+      PipeBarrier<PIPE_V>();
+      Gather(output, pages, offsets.ReinterpretCast<uint32_t>(), 0, uint32_t(kTile));
+      ShiftLeft(column.ReinterpretCast<uint32_t>(), column.ReinterpretCast<uint32_t>(), uint32_t(7), kTile);
+      PipeBarrier<PIPE_V>();
+      ShiftLeft(output.ReinterpretCast<uint32_t>(), output.ReinterpretCast<uint32_t>(), uint32_t(7), kTile);
+      Sub(canonical, canonical, column, kTile);
+      PipeBarrier<PIPE_V>();
+      Add(output, output, canonical, kTile);
+      PipeBarrier<PIPE_V>();
+      Select(output.ReinterpretCast<float>(), mask, output.ReinterpretCast<float>(), original.ReinterpretCast<float>(),
+             SELMODE::VSEL_TENSOR_TENSOR_MODE, kTile);
+      PipeBarrier<PIPE_V>();
+      Sync<HardEvent::V_S>();
+      Store(d.pointers[6], int64_t(state) * hot + base, output, kTile);
+      Sync<HardEvent::S_V>();
+    }
+    Sync<HardEvent::V_S>();
+  }
+
   __aicore__ inline void LoadTranslations(int32_t row, int32_t base, int32_t count) {
     GlobalTensor<int32_t> device, host;
     device.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(d.pointers[8]));
