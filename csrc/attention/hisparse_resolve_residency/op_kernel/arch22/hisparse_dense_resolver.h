@@ -405,6 +405,303 @@ class DenseResolver {
   static constexpr int32_t kMaskBase = 14 * kTile;  // 4 bit masks
   static constexpr int32_t kPageBase = 16 * kTile;  // two page rows
 
+  __aicore__ inline void LoadUnionPages(int32_t windowOffset, int32_t windowColumns) {
+    GlobalTensor<int32_t> source, resident;
+    source.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(d.pointers[3]));
+    resident.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(d.pointers[4]));
+    auto srcPages = order[kPageBase];
+    auto resPages = order[kPageBase + windowColumns];
+    const int32_t available = int32_t(d.geometry[8]) - windowOffset;
+    const int32_t count = available < windowColumns ? available : windowColumns;
+    DataCopyPad(srcPages, source[int64_t(request) * d.geometry[9] + windowOffset],
+                DataCopyExtParams{1, uint32_t(count * 4), 0, 0, 0}, DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+    DataCopyPad(resPages, resident[int64_t(state) * d.geometry[13] + windowOffset],
+                DataCopyExtParams{1, uint32_t(count * 4), 0, 0, 0}, DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+    Sync<HardEvent::MTE2_V>();
+  }
+
+  // Everything about a token tile that does not depend on the page window: the
+  // clamped token, its page column and offset, and the token-range mask. The
+  // window loop reuses all of it, so a wide table only repeats the gathers.
+  __aicore__ inline void LoadTile(int32_t row, int32_t base, int32_t n) {
+    const int32_t cols = d.geometry[8];
+    auto token = order[kVecBase + 0 * kTile];
+    auto safe = order[kVecBase + 1 * kTile];
+    auto column = order[kVecBase + 2 * kTile];
+    auto offset = order[kVecBase + 3 * kTile];
+    auto floats = order[kVecBase + 6 * kTile].ReinterpretCast<float>();
+    auto lower = order[kVecBase + 7 * kTile];
+    auto upper = order[kVecBase + 8 * kTile];
+    auto zeros = order[kVecBase + 9 * kTile];
+    auto vMask = order[kMaskBase].ReinterpretCast<uint8_t>();
+    auto vHostMask = order[kMaskBase + 3 * kTile / 4].ReinterpretCast<uint8_t>();
+    GlobalTensor<int32_t> logical;
+    logical.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(d.pointers[0]));
+    DataCopyPad(token, logical[int64_t(row) * d.geometry[4] + base], DataCopyExtParams{1, uint32_t(n * 4), 0, 0, 0},
+                DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+    Sync<HardEvent::MTE2_V>();
+    Duplicate(lower, int32_t(-1), n);
+    Duplicate(upper, cols * 128 - 1, n);
+    Duplicate(zeros, int32_t(0), n);
+    PipeBarrier<PIPE_V>();
+    // Clamp, then derive column/offset with shifts only: no division.
+    Max(safe, token, zeros, n);
+    PipeBarrier<PIPE_V>();
+    Min(safe, safe, upper, n);
+    PipeBarrier<PIPE_V>();
+    ShiftRight(column.ReinterpretCast<uint32_t>(), safe.ReinterpretCast<uint32_t>(), uint32_t(7), n);
+    PipeBarrier<PIPE_V>();
+    ShiftLeft(offset.ReinterpretCast<uint32_t>(), column.ReinterpretCast<uint32_t>(), uint32_t(7), n);
+    PipeBarrier<PIPE_V>();
+    Sub(offset, safe, offset, n);
+    PipeBarrier<PIPE_V>();
+    // token validity: 0 <= token < cols * 128.
+    Cast(floats, token, RoundMode::CAST_NONE, n);
+    PipeBarrier<PIPE_V>();
+    CompareScalar(vMask, floats, 0.0f, CMPMODE::GE, n);
+    PipeBarrier<PIPE_V>();
+    CompareScalar(vHostMask, floats, float(cols * 128), CMPMODE::LT, n);
+    PipeBarrier<PIPE_V>();
+    And(vHostMask.ReinterpretCast<uint16_t>(), vHostMask.ReinterpretCast<uint16_t>(), vMask.ReinterpretCast<uint16_t>(),
+        n / 16);
+    PipeBarrier<PIPE_V>();
+  }
+
+  // Vectorized page translation of one tile inside one page window: token ->
+  // host/device. The window owns the columns [windowOffset, +windowColumns), so
+  // a table wider than the scratch above the union tiles just takes another
+  // pass with the same tiles. With `accumulate` the result is merged into
+  // hostV/devV, which the caller initialised to -1; without it, it is the
+  // whole answer and the tiles are handed back directly.
+  __aicore__ inline void TranslateTileWindow(int32_t n, int32_t windowOffset, int32_t windowColumns, bool accumulate,
+                                             LocalTensor<int32_t> srcPages, LocalTensor<int32_t> resPages,
+                                             LocalTensor<int32_t>& hostV, LocalTensor<int32_t>& devV) {
+    auto column = order[kVecBase + 2 * kTile];
+    auto offset = order[kVecBase + 3 * kTile];
+    auto colByte = order[kVecBase + 12 * kTile];
+    // safe is dead after LoadTile derived column/offset, so the window pass
+    // reuses it as the window offset tile.
+    auto safe = order[kVecBase + 1 * kTile];
+    // A single window writes straight into the caller's tiles, so the only
+    // thing a window pass needs is a place to stage its own gather.
+    LocalTensor<int32_t> hostW = accumulate ? order[kVecBase + 10 * kTile] : hostV;
+    LocalTensor<int32_t> devW = accumulate ? order[kVecBase + 11 * kTile] : devV;
+    auto floats = order[kVecBase + 6 * kTile].ReinterpretCast<float>();
+    auto lower = order[kVecBase + 7 * kTile];
+    auto upper = order[kVecBase + 8 * kTile];
+    auto zeros = order[kVecBase + 9 * kTile];
+    auto vMask = order[kMaskBase].ReinterpretCast<uint8_t>();
+    auto vWin = order[kMaskBase + kTile / 4].ReinterpretCast<uint8_t>();
+    auto vPageMask = order[kMaskBase + 2 * kTile / 4].ReinterpretCast<uint8_t>();
+    auto vHostMask = order[kMaskBase + 3 * kTile / 4].ReinterpretCast<uint8_t>();
+    if (accumulate) {
+      // Window membership is decided against the absolute page index, so
+      // every comparison is against a non-negative bound.
+      Cast(floats, column, RoundMode::CAST_NONE, n);
+      PipeBarrier<PIPE_V>();
+      CompareScalar(vWin, floats, float(windowOffset), CMPMODE::GE, n);
+      PipeBarrier<PIPE_V>();
+      CompareScalar(vMask, floats, float(windowOffset + windowColumns), CMPMODE::LT, n);
+      PipeBarrier<PIPE_V>();
+      And(vWin.ReinterpretCast<uint16_t>(), vWin.ReinterpretCast<uint16_t>(), vMask.ReinterpretCast<uint16_t>(),
+          n / 16);
+      PipeBarrier<PIPE_V>();
+      // The gather index is relative to the window; clamp it so the
+      // references of another window read a legal slot. The mask above
+      // already rejected them, and column stays absolute for the next pass.
+      Duplicate(safe, windowOffset, n);
+      PipeBarrier<PIPE_V>();
+      Duplicate(upper, windowColumns - 1, n);
+      PipeBarrier<PIPE_V>();
+      Sub(colByte, column, safe, n);
+      PipeBarrier<PIPE_V>();
+      Max(colByte, colByte, zeros, n);
+      PipeBarrier<PIPE_V>();
+      Min(colByte, colByte, upper, n);
+      PipeBarrier<PIPE_V>();
+      ShiftLeft(colByte.ReinterpretCast<uint32_t>(), colByte.ReinterpretCast<uint32_t>(), uint32_t(2), n);
+    } else {
+      ShiftLeft(colByte.ReinterpretCast<uint32_t>(), column.ReinterpretCast<uint32_t>(), uint32_t(2), n);
+    }
+    PipeBarrier<PIPE_V>();
+    // host = page * 128 + offset, gated by page > 0, token range and hostRows.
+    Gather(hostW, srcPages, colByte.ReinterpretCast<uint32_t>(), 0, uint32_t(n));
+    PipeBarrier<PIPE_V>();
+    Cast(floats, hostW, RoundMode::CAST_NONE, n);
+    PipeBarrier<PIPE_V>();
+    CompareScalar(vMask, floats, 0.0f, CMPMODE::GT, n);
+    PipeBarrier<PIPE_V>();
+    CompareScalar(vPageMask, floats, float(int32_t((d.geometry[3] + 127) / 128)), CMPMODE::LT, n);
+    PipeBarrier<PIPE_V>();
+    And(vMask.ReinterpretCast<uint16_t>(), vMask.ReinterpretCast<uint16_t>(), vPageMask.ReinterpretCast<uint16_t>(),
+        n / 16);
+    PipeBarrier<PIPE_V>();
+    ShiftLeft(hostW.ReinterpretCast<uint32_t>(), hostW.ReinterpretCast<uint32_t>(), uint32_t(7), n);
+    PipeBarrier<PIPE_V>();
+    Add(hostW, hostW, offset, n);
+    PipeBarrier<PIPE_V>();
+    Select(hostW.ReinterpretCast<float>(), vMask, hostW.ReinterpretCast<float>(), lower.ReinterpretCast<float>(),
+           SELMODE::VSEL_TENSOR_TENSOR_MODE, n);
+    PipeBarrier<PIPE_V>();
+    Select(hostW.ReinterpretCast<float>(), vHostMask, hostW.ReinterpretCast<float>(), lower.ReinterpretCast<float>(),
+           SELMODE::VSEL_TENSOR_TENSOR_MODE, n);
+    PipeBarrier<PIPE_V>();
+    Cast(floats, hostW, RoundMode::CAST_NONE, n);
+    PipeBarrier<PIPE_V>();
+    CompareScalar(vPageMask, floats, float(int32_t(d.geometry[3])), CMPMODE::LT, n);
+    PipeBarrier<PIPE_V>();
+    Select(hostW.ReinterpretCast<float>(), vPageMask, hostW.ReinterpretCast<float>(), lower.ReinterpretCast<float>(),
+           SELMODE::VSEL_TENSOR_TENSOR_MODE, n);
+    PipeBarrier<PIPE_V>();
+    // device = resident * 128 + offset, gated by resident >= 0, non-null
+    // block and the same token range.
+    Gather(devW, resPages, colByte.ReinterpretCast<uint32_t>(), 0, uint32_t(n));
+    PipeBarrier<PIPE_V>();
+    Cast(floats, devW, RoundMode::CAST_NONE, n);
+    PipeBarrier<PIPE_V>();
+    CompareScalar(vMask, floats, 0.0f, CMPMODE::GE, n);
+    PipeBarrier<PIPE_V>();
+    CompareScalar(vPageMask, floats, float(int32_t(d.geometry[15])), CMPMODE::NE, n);
+    PipeBarrier<PIPE_V>();
+    And(vMask.ReinterpretCast<uint16_t>(), vMask.ReinterpretCast<uint16_t>(), vPageMask.ReinterpretCast<uint16_t>(),
+        n / 16);
+    PipeBarrier<PIPE_V>();
+    ShiftLeft(devW.ReinterpretCast<uint32_t>(), devW.ReinterpretCast<uint32_t>(), uint32_t(7), n);
+    PipeBarrier<PIPE_V>();
+    Add(devW, devW, offset, n);
+    PipeBarrier<PIPE_V>();
+    Select(devW.ReinterpretCast<float>(), vMask, devW.ReinterpretCast<float>(), lower.ReinterpretCast<float>(),
+           SELMODE::VSEL_TENSOR_TENSOR_MODE, n);
+    PipeBarrier<PIPE_V>();
+    Select(devW.ReinterpretCast<float>(), vHostMask, devW.ReinterpretCast<float>(), lower.ReinterpretCast<float>(),
+           SELMODE::VSEL_TENSOR_TENSOR_MODE, n);
+    PipeBarrier<PIPE_V>();
+    if (accumulate) {
+      Select(hostV.ReinterpretCast<float>(), vWin, hostW.ReinterpretCast<float>(), hostV.ReinterpretCast<float>(),
+             SELMODE::VSEL_TENSOR_TENSOR_MODE, n);
+      PipeBarrier<PIPE_V>();
+      Select(devV.ReinterpretCast<float>(), vWin, devW.ReinterpretCast<float>(), devV.ReinterpretCast<float>(),
+             SELMODE::VSEL_TENSOR_TENSOR_MODE, n);
+      PipeBarrier<PIPE_V>();
+    }
+  }
+
+  __aicore__ inline void UnionTile(int32_t row, int32_t base, int32_t n, int32_t windowColumns, int32_t windows,
+                                   bool pagesLoaded) {
+    auto host = order[kVecBase + 4 * kTile];
+    auto device = order[kVecBase + 5 * kTile];
+    auto floats = order[kVecBase + 6 * kTile].ReinterpretCast<float>();
+    // The compaction below runs after the window loop, so it reuses the
+    // window tiles (10, 11) and the spare tile (12, 13).
+    auto pos = order[kVecBase + 10 * kTile];
+    auto keptPos = order[kVecBase + 12 * kTile];
+    auto keptHost = order[kVecBase + 13 * kTile];
+    auto vMask = order[kMaskBase].ReinterpretCast<uint8_t>();
+    auto vPageMask = order[kMaskBase + 2 * kTile / 4].ReinterpretCast<uint8_t>();
+    LoadTile(row, base, n);
+    if (windows > 1) {
+      Duplicate(host, int32_t(-1), n);
+      Duplicate(device, int32_t(-1), n);
+      PipeBarrier<PIPE_V>();
+    }
+    for (int32_t window = 0; window < windows; ++window) {
+      if (!pagesLoaded) {
+        // The previous window's gathers read these rows, so the reload
+        // has to wait for the vector pipe.
+        Sync<HardEvent::V_MTE2>();
+        LoadUnionPages(window * windowColumns, windowColumns);
+      }
+      TranslateTileWindow(n, window * windowColumns, windowColumns, windows > 1, order[kPageBase],
+                          order[kPageBase + windowColumns], host, device);
+    }
+    Sync<HardEvent::V_S>();
+    Store(d.pointers[10], int64_t(row) * topk + base, host, n);
+    // cold = device < 0 && host >= 0.
+    Cast(floats, device, RoundMode::CAST_NONE, n);
+    PipeBarrier<PIPE_V>();
+    CompareScalar(vMask, floats, 0.0f, CMPMODE::LT, n);
+    PipeBarrier<PIPE_V>();
+    Cast(floats, host, RoundMode::CAST_NONE, n);
+    PipeBarrier<PIPE_V>();
+    CompareScalar(vPageMask, floats, 0.0f, CMPMODE::GE, n);
+    PipeBarrier<PIPE_V>();
+    And(vMask.ReinterpretCast<uint16_t>(), vMask.ReinterpretCast<uint16_t>(), vPageMask.ReinterpretCast<uint16_t>(),
+        n / 16);
+    PipeBarrier<PIPE_V>();
+    // Only the cold count is needed here. Positions are generated below
+    // for new entries; repeated references need no ordered insertion.
+    GatherMaskParams params;
+    params.repeatTimes = 1;
+    params.src0BlockStride = 1;
+    params.src0RepeatStride = 8;
+    params.src1RepeatStride = 8;
+    uint64_t hostCount = 0;
+    GatherMask(keptHost.ReinterpretCast<uint32_t>(), host.ReinterpretCast<uint32_t>(),
+               vMask.ReinterpretCast<uint32_t>(), true, uint32_t(n), params, hostCount);
+    Sync<HardEvent::V_S>();
+    auto canonical = order[11 * kTile];
+    if (hostCount) {
+      // LoadTile retained the logical page column and row offset.
+      Sync<HardEvent::S_V>();
+      ShiftLeft(canonical.ReinterpretCast<uint32_t>(), order[2 * kTile].ReinterpretCast<uint32_t>(), uint32_t(2), n);
+      PipeBarrier<PIPE_V>();
+      Gather(order[0], keys[1024], canonical.ReinterpretCast<uint32_t>(), 0, uint32_t(n));
+      PipeBarrier<PIPE_V>();
+      ShiftLeft(canonical.ReinterpretCast<uint32_t>(), order[0].ReinterpretCast<uint32_t>(), uint32_t(7), n);
+      PipeBarrier<PIPE_V>();
+      Add(canonical, canonical, order[3 * kTile], n);
+      PipeBarrier<PIPE_V>();
+      Duplicate(order[0], int32_t(0), n);
+      PipeBarrier<PIPE_V>();
+      Max(canonical, canonical, order[0], n);
+      Sync<HardEvent::V_S>();
+    }
+    references += int32_t(hostCount);
+    if (hostCount) {
+      // Gather every prior state in parallel. Only previously unseen
+      // cold references need scalar ordered insertion; publication of
+      // repeated references is entirely vectorized.
+      Sync<HardEvent::S_V>();
+      auto offsets = order[0];
+      auto selected = order[kTile];
+      auto missingMask = order[kMaskBase + kTile / 4].ReinterpretCast<uint8_t>();
+      ShiftLeft(offsets.ReinterpretCast<uint32_t>(), canonical.ReinterpretCast<uint32_t>(), uint32_t(2), n);
+      PipeBarrier<PIPE_V>();
+      Gather(selected, values, offsets.ReinterpretCast<uint32_t>(), 0, uint32_t(n));
+      PipeBarrier<PIPE_V>();
+      // kHit and kMiss are far from -1: fp32 sign/exact -1 test is safe.
+      Cast(floats, selected, RoundMode::CAST_NONE, n);
+      PipeBarrier<PIPE_V>();
+      CompareScalar(missingMask, floats, -1.0f, CMPMODE::EQ, n);
+      PipeBarrier<PIPE_V>();
+      And(missingMask.ReinterpretCast<uint16_t>(), missingMask.ReinterpretCast<uint16_t>(),
+          vMask.ReinterpretCast<uint16_t>(), n / 16);
+      PipeBarrier<PIPE_V>();
+      CreateVecIndex(pos, int32_t(int64_t(row - first) * topk + base), uint32_t(n));
+      PipeBarrier<PIPE_V>();
+      uint64_t newCount = 0, idCount = 0;
+      GatherMask(keptPos, pos, missingMask.ReinterpretCast<uint32_t>(), true, uint32_t(n), params, newCount);
+      PipeBarrier<PIPE_V>();
+      GatherMask(keptHost, canonical, missingMask.ReinterpretCast<uint32_t>(), true, uint32_t(n), params, idCount);
+      PipeBarrier<PIPE_V>();
+      Muls(selected, canonical, int32_t(-1), n);
+      PipeBarrier<PIPE_V>();
+      Adds(selected, selected, int32_t(-2), n);
+      PipeBarrier<PIPE_V>();
+      Select(device.ReinterpretCast<float>(), vMask, selected.ReinterpretCast<float>(), device.ReinterpretCast<float>(),
+             SELMODE::VSEL_TENSOR_TENSOR_MODE, n);
+      Sync<HardEvent::V_S>();
+      for (int32_t i = 0; i < int32_t(newCount); ++i) {
+        const int32_t h = keptHost.GetValue(i);
+        if (values.GetValue(h) == -1) {
+          values.SetValue(h, keptPos.GetValue(i));
+          ++misses;
+        }
+      }
+    }
+    Store(d.pointers[8], int64_t(row) * topk + base, device, n);
+  }
+
  private:
   const HiSparseArch22Descriptor& d;
   int32_t rows, topk, hot, hashSize;
