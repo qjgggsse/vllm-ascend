@@ -1246,3 +1246,34 @@ def test_hisparse_resolve_residency_dense_aliases_and_replay(capture, columns, w
     finally:
         if graph is not None:
             graph.reset()
+
+
+@_arch22_only
+def test_hisparse_resolve_residency_dense_core_reuse():
+    """More request groups than AIV cores must reset cached page translations."""
+    requests_count, topk, hot_size, block = 65, 2048, 4096, 128
+    source = torch.arange(1, requests_count * 2 + 1, dtype=torch.int32).view(requests_count, 2)
+    resident = torch.zeros_like(source)
+    requests = torch.arange(requests_count, dtype=torch.int32)
+    states = requests.flip(0)
+    hot_table = torch.arange(1, requests_count * hot_size // block + 1, dtype=torch.int32).view(requests_count, -1)
+    logical = torch.arange(topk, dtype=torch.int32).remainder(2 * block).repeat(requests_count, 1)
+    tags = torch.full((requests_count, hot_size), -1, dtype=torch.int32)
+    lru = torch.arange(hot_size, dtype=torch.int16).repeat(requests_count, 1)
+    expected = reference(logical, requests, states, source, resident, hot_table, tags, lru, block)
+    actual, attention = run_resolver(
+        logical,
+        hot_table,
+        requests,
+        states,
+        source,
+        resident,
+        tags,
+        lru,
+        block=block,
+        union_rows=hot_size,
+        host_rows=(requests_count * 2 + 1) * block,
+        attention_output=True,
+    )
+    assert_matches_reference(actual, expected)
+    torch.testing.assert_close(attention.cpu(), expected[0])
