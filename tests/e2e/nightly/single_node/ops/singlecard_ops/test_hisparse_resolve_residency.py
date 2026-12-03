@@ -550,6 +550,8 @@ def test_hisparse_resolve_residency_arch22_matches_reference(compact, resident_n
     "query_rows,hot_size,cross_stream,compact",
     [
         (4, 10240, False, False),
+        (4, 8192, False, False),
+        (4, 8192, True, True),
         (3, 4096, True, False),
         (2, 4096, False, True),
     ],
