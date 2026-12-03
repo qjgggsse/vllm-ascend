@@ -702,6 +702,240 @@ class DenseResolver {
     Store(d.pointers[8], int64_t(row) * topk + base, device, n);
   }
 
+  __aicore__ inline void PublishCached() {
+    // Allocation and LRU are complete. Reuse order[] for vector publication;
+    // cached hash slots let every cold reference gather its final hot slot.
+    auto device = order;
+    auto offsets = order[kTile];
+    auto high = order[2 * kTile];
+    auto lower = order[3 * kTile];
+    auto result = order[4 * kTile];
+    auto scratch = order[5 * kTile];
+    auto pages = order[6 * kTile];
+    auto zeros = order[7 * kTile];
+    auto rowOut = order[8 * kTile];
+    auto mask = order[9 * kTile].ReinterpretCast<uint8_t>();
+    auto capacityMask = order[9 * kTile + kTile / 4].ReinterpretCast<uint8_t>();
+    const int64_t capacity = d.geometry[23];
+    const int64_t gap = d.geometry[19];
+    // gap >= block size: this physical-row bound is equivalent to testing
+    // mapped < capacity, without overflowing or rounding the mapped value.
+    const int32_t deviceLimit = int32_t(capacity / gap * 128 + (capacity % gap < 128 ? capacity % gap : 128));
+    GlobalTensor<int32_t> cached, table;
+    cached.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(d.pointers[8]));
+    table.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(d.pointers[5]));
+    Sync<HardEvent::S_V>();
+    Duplicate(lower, int32_t(-1), kTile);
+    Duplicate(zeros, int32_t(0), kTile);
+    DataCopyPad(pages, table[int64_t(request) * d.geometry[17]],
+                DataCopyExtParams{1, uint32_t((hot + 127) / 128 * 4), 0, 0, 0},
+                DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+    Sync<HardEvent::MTE2_V>();
+    GatherMaskParams params{1, 1, 8, 8};
+    for (int32_t row = first; row < end; ++row) {
+      int32_t count = 0;
+      for (int32_t base = 0; base < topk; base += kTile) {
+        const int32_t n = topk - base < kTile ? topk - base : kTile;
+        Sync<HardEvent::V_MTE2>();
+        DataCopyPad(device, cached[int64_t(row) * topk + base], DataCopyExtParams{1, uint32_t(n * 4), 0, 0, 0},
+                    DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+        Sync<HardEvent::MTE2_V>();
+        Cast(scratch.ReinterpretCast<float>(), device, RoundMode::CAST_NONE, n);
+        PipeBarrier<PIPE_V>();
+        CompareScalar(mask, scratch.ReinterpretCast<float>(), -1.0f, CMPMODE::LT, n);
+        PipeBarrier<PIPE_V>();
+        // device = -hash_slot-2 for cold references. All other lanes
+        // gather index zero and are masked before indexing hot pages.
+        Muls(offsets, device, int32_t(-4), n);
+        PipeBarrier<PIPE_V>();
+        Adds(offsets, offsets, int32_t(-8), n);
+        PipeBarrier<PIPE_V>();
+        Select(offsets.ReinterpretCast<float>(), mask, offsets.ReinterpretCast<float>(), zeros.ReinterpretCast<float>(),
+               SELMODE::VSEL_TENSOR_TENSOR_MODE, n);
+        PipeBarrier<PIPE_V>();
+        Gather(result, values, offsets.ReinterpretCast<uint32_t>(), 0, uint32_t(n));
+        PipeBarrier<PIPE_V>();
+        ShiftLeft(result.ReinterpretCast<uint32_t>(), result.ReinterpretCast<uint32_t>(), uint32_t(16), n);
+        PipeBarrier<PIPE_V>();
+        ShiftRight(result.ReinterpretCast<uint32_t>(), result.ReinterpretCast<uint32_t>(), uint32_t(16), n);
+        PipeBarrier<PIPE_V>();
+        Select(result.ReinterpretCast<float>(), mask, result.ReinterpretCast<float>(), zeros.ReinterpretCast<float>(),
+               SELMODE::VSEL_TENSOR_TENSOR_MODE, n);
+        PipeBarrier<PIPE_V>();
+        ShiftRight(high.ReinterpretCast<uint32_t>(), result.ReinterpretCast<uint32_t>(), uint32_t(7), n);
+        PipeBarrier<PIPE_V>();
+        ShiftLeft(offsets.ReinterpretCast<uint32_t>(), high.ReinterpretCast<uint32_t>(), uint32_t(2), n);
+        PipeBarrier<PIPE_V>();
+        Gather(scratch, pages, offsets.ReinterpretCast<uint32_t>(), 0, uint32_t(n));
+        PipeBarrier<PIPE_V>();
+        ShiftLeft(scratch.ReinterpretCast<uint32_t>(), scratch.ReinterpretCast<uint32_t>(), uint32_t(7), n);
+        ShiftLeft(high.ReinterpretCast<uint32_t>(), high.ReinterpretCast<uint32_t>(), uint32_t(7), n);
+        PipeBarrier<PIPE_V>();
+        Sub(result, result, high, n);
+        PipeBarrier<PIPE_V>();
+        Add(result, result, scratch, n);
+        PipeBarrier<PIPE_V>();
+        Select(device.ReinterpretCast<float>(), mask, result.ReinterpretCast<float>(), device.ReinterpretCast<float>(),
+               SELMODE::VSEL_TENSOR_TENSOR_MODE, n);
+        PipeBarrier<PIPE_V>();
+        Cast(scratch.ReinterpretCast<float>(), device, RoundMode::CAST_NONE, n);
+        PipeBarrier<PIPE_V>();
+        CompareScalar(mask, scratch.ReinterpretCast<float>(), 0.0f, CMPMODE::GE, n);
+        PipeBarrier<PIPE_V>();
+        if (capacity) {
+          CompareScalar(capacityMask, scratch.ReinterpretCast<float>(), float(deviceLimit), CMPMODE::LT, n);
+          PipeBarrier<PIPE_V>();
+          And(mask.ReinterpretCast<uint16_t>(), mask.ReinterpretCast<uint16_t>(),
+              capacityMask.ReinterpretCast<uint16_t>(), n / 16);
+          PipeBarrier<PIPE_V>();
+        }
+        ShiftRight(high.ReinterpretCast<uint32_t>(), device.ReinterpretCast<uint32_t>(), uint32_t(7), n);
+        PipeBarrier<PIPE_V>();
+        Muls(high, high, int32_t(d.geometry[19]) - 128, n);
+        PipeBarrier<PIPE_V>();
+        Add(result, device, high, n);
+        PipeBarrier<PIPE_V>();
+        Select(result.ReinterpretCast<float>(), mask, result.ReinterpretCast<float>(), lower.ReinterpretCast<float>(),
+               SELMODE::VSEL_TENSOR_TENSOR_MODE, n);
+        PipeBarrier<PIPE_V>();
+        uint64_t valid = 0;
+        GatherMask(scratch, result, mask.ReinterpretCast<uint32_t>(), true, uint32_t(n), params, valid);
+        PipeBarrier<PIPE_V>();
+        Sync<HardEvent::V_S>();
+        Store(d.pointers[8], int64_t(row) * topk + base, device, n);
+        Store(d.pointers[9], int64_t(row) * d.geometry[18] + (capacity ? count : base), capacity ? scratch : result,
+              capacity ? uint32_t(valid) : uint32_t(n));
+        count += int32_t(valid);
+      }
+      if (capacity) {
+        for (int32_t base = count; base < topk; base += kTile) {
+          Store(d.pointers[9], int64_t(row) * d.geometry[18] + base, lower, topk - base < kTile ? topk - base : kTile);
+        }
+      }
+      rowOut.SetValue(0, count);
+      Store(d.pointers[11], int64_t(row) * d.geometry[20], rowOut, 1);
+      int32_t swaps = misses - (row - first) * topk;
+      swaps = swaps < 0 ? 0 : (swaps > topk ? topk : swaps);
+      rowOut.SetValue(0, swaps);
+      Store(d.pointers[14], row, rowOut, 1);
+      for (int32_t i = 0; i < 8; ++i) rowOut.SetValue(i, 0);
+      if (row == first) {
+        rowOut.SetValue(1, references - misses);
+        rowOut.SetValue(2, misses);
+      }
+      Store(d.pointers[17], int64_t(row) * 8, rowOut, 8);
+    }
+  }
+
+  __aicore__ inline void LoadTranslations(int32_t row, int32_t base, int32_t count) {
+    GlobalTensor<int32_t> device, host;
+    device.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(d.pointers[8]));
+    host.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(d.pointers[10]));
+    const int64_t offset = int64_t(row) * topk + base;
+    Sync<HardEvent::S_MTE2>();
+    DataCopyPad(io, device[offset], DataCopyExtParams{1, uint32_t(count * 4), 0, 0, 0},
+                DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+    DataCopyPad(io[kTile], host[offset], DataCopyExtParams{1, uint32_t(count * 4), 0, 0, 0},
+                DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+    Sync<HardEvent::MTE2_S>();
+  }
+
+  __aicore__ inline void Publish(bool valid) {
+    // Only the request leader reads its cached plan inputs, through MTE2.
+    // Invalid requests retain the original fill path. Descriptor
+    // fields are hoisted into locals: the compiler cannot prove the
+    // opaque UB tensor ops do not alias the descriptor, so every d.*
+    // access would otherwise re-load UB inside the hot loop.
+    const bool compact = d.geometry[23] != 0;
+    const uint64_t deviceOut = d.pointers[8];
+    const uint64_t hostOut = d.pointers[10];
+    const uint64_t attentionOut = d.pointers[9];
+    const int64_t attentionStride = d.geometry[18];
+    const int32_t blockSpan = d.geometry[16];
+    const int64_t attentionGap = d.geometry[19];
+    const int64_t attentionCapacity = d.geometry[23];
+    const uint64_t maskOut = d.pointers[15];
+    const bool byteMask = d.geometry[24] != 0;
+    for (int32_t row = first; row < end; ++row) {
+      int32_t count = 0, compactCount = 0;
+      for (int32_t base = 0; base < topk; base += kTile) {
+        int32_t extent = topk - base < kTile ? topk - base : kTile;
+        if (valid) LoadTranslations(row, base, extent);
+        for (int32_t i = 0; i < extent; ++i) {
+          int32_t device = valid ? io.GetValue(i) : -1;
+          const int32_t h = valid && !error && device < -1 ? -device - 2 : -1;
+          // Resident aliases do not consume a cold miss mask.
+          io.SetValue(kTile + i, h);
+          if (h >= 0) device = Physical(values.GetValue(h) & kSlotMask);
+          if (error) device = -1;
+          io.SetValue(i, device);
+          count += device >= 0;
+        }
+        Store(deviceOut, int64_t(row) * topk + base, io, extent);
+        // Valid requests already published these immutable Host rows.
+        if (!valid) Store(hostOut, int64_t(row) * topk + base, io[kTile], extent);
+        if (attentionOut) {
+          int32_t kept = 0;
+          for (int32_t i = 0; i < extent; ++i) {
+            int32_t device = io.GetValue(i);
+            int64_t mapped = device < 0 ? -1 : int64_t(device / blockSpan) * attentionGap + device % blockSpan;
+            if (!compact)
+              io.SetValue(i, mapped);
+            else if (mapped >= 0 && mapped < attentionCapacity)
+              io.SetValue(kept++, mapped);
+          }
+          if (compact) {
+            // Keep order and duplicates; only Attention is compacted.
+            // Virtual indices and the refill plan retain their ABI.
+            Store(attentionOut, int64_t(row) * attentionStride + compactCount, io, kept);
+            compactCount += kept;
+          } else {
+            Store(attentionOut, int64_t(row) * attentionStride + base, io, extent);
+          }
+        }
+        // The Core compact plan is the primary interface. Optional
+        // masks identify only the first occurrence of each miss.
+        if (maskOut) {
+          for (int32_t i = 0; i < extent; ++i) {
+            int32_t h = io.GetValue(kTile + i);
+            bool miss = h >= 0 && (values.GetValue(h) & kMiss) && values.GetValue(h) >= 0;
+            // Publication follows stable row/column order. Consume
+            // the miss bit once while preserving the assigned slot
+            // for subsequent references, including later tiles.
+            if (miss) values.SetValue(h, values.GetValue(h) & ~kMiss);
+            if (byteMask)
+              io.ReinterpretCast<uint8_t>().SetValue(i, uint8_t(miss));
+            else
+              io.SetValue(i, int32_t(miss));
+          }
+          if (byteMask)
+            Store(maskOut, int64_t(row) * topk + base, io.ReinterpretCast<uint8_t>(), extent);
+          else
+            Store(maskOut, int64_t(row) * topk + base, io, extent);
+        }
+      }
+      if (compact) {
+        for (int32_t i = 0; i < kTile; ++i) io.SetValue(i, -1);
+        for (int32_t base = compactCount; base < topk; base += kTile) {
+          int32_t extent = topk - base < kTile ? topk - base : kTile;
+          Store(attentionOut, int64_t(row) * attentionStride + base, io, extent);
+        }
+        count = compactCount;
+      }
+      Scalar(d.pointers[11], int64_t(row) * d.geometry[20], count);
+      int32_t swaps = misses - (row - first) * topk;
+      swaps = swaps < 0 ? 0 : (swaps > topk ? topk : swaps);
+      Scalar(d.pointers[14], row, error ? 0 : swaps);
+      for (int32_t i = 0; i < 8; ++i) io.SetValue(i, 0);
+      if (row == first) {
+        io.SetValue(0, error);
+        io.SetValue(1, error ? 0 : references - misses);
+        io.SetValue(2, error ? 0 : misses);
+      }
+      Store(d.pointers[17], int64_t(row) * 8, io, 8);
+    }
+  }
+
  private:
   const HiSparseArch22Descriptor& d;
   int32_t rows, topk, hot, hashSize;
