@@ -1128,3 +1128,121 @@ def test_hisparse_resolve_residency_union_overflow_preserves_state(capture, comp
         torch.npu.synchronize()
         if graph is not None:
             graph.reset()
+
+
+@_arch22_only
+@pytest.mark.parametrize("capture", [False, True])
+@pytest.mark.parametrize("columns", [256, 257])
+@pytest.mark.parametrize("with_attention", [False, True])
+@pytest.mark.parametrize("hot_size", [4096, 8192])
+def test_hisparse_resolve_residency_dense_aliases_and_replay(capture, columns, with_attention, hot_size):
+    """Cover dense-map geometry and its generic fallback with a CPU oracle."""
+    block, topk, request_count = 128, 2048, 2
+    generator = torch.Generator().manual_seed(71)
+    source = torch.arange(1, 1 + request_count * columns, dtype=torch.int32).view(request_count, columns)
+    source[:, 1] = source[:, 0]  # Different logical pages share the same Host rows.
+    resident = torch.zeros_like(source)
+    resident[:, 3:8] = 700 + torch.arange(5, dtype=torch.int32)
+    requests = torch.tensor([0, 0, 1, 1], dtype=torch.int32)
+    states = torch.tensor([1, 0], dtype=torch.int32)
+    hot_table = torch.arange(1, 1 + request_count * hot_size // block, dtype=torch.int32).view(request_count, -1)
+    indices = torch.randint(columns * block, (4, topk), generator=generator, dtype=torch.int32)
+    indices[:, ::11] = -1
+    tags = torch.full((request_count, hot_size), -1, dtype=torch.int32)
+    lru = torch.stack([torch.randperm(hot_size, generator=generator) for _ in range(request_count)]).short()
+    device = {
+        name: value.npu()
+        for name, value in {
+            "indices": indices,
+            "requests": requests,
+            "states": states,
+            "source": source,
+            "resident": resident,
+            "table": hot_table,
+            "tags": tags,
+            "lru": lru,
+        }.items()
+    }
+    output, resolved, swap_host, swap_device = (torch.empty_like(device["indices"]) for _ in range(4))
+    attention_storage = torch.full((4, topk + 8), -9, dtype=torch.int32, device="npu")
+    attention = attention_storage[:, :topk] if with_attention else None
+    errors = torch.zeros((4, 8), dtype=torch.int32, device="npu")
+    counts = torch.empty(4, dtype=torch.int32, device="npu")
+    swap_counts = torch.empty_like(counts)
+    initial_counter = 2**32 - 2
+    stats = torch.full((2,), initial_counter, dtype=torch.int64, device="npu")
+
+    def run():
+        torch.ops._C_ascend.hisparse_resolve_residency(
+            device["indices"],
+            device["table"],
+            device["requests"],
+            device["states"],
+            device["source"],
+            device["resident"],
+            None,
+            device["tags"],
+            device["lru"],
+            output,
+            resolved,
+            errors,
+            attention,
+            counts,
+            swap_host,
+            swap_device,
+            swap_counts,
+            None,
+            stats,
+            (request_count * columns + 1) * block,
+            block,
+            block,
+            block,
+            0,
+            block,
+            hot_size,
+            0,
+        )
+
+    graph = None
+    try:
+        for step in range(3):
+            # Change graph inputs and reset cache state; captured values must not leak.
+            current = indices.roll(step * 13, dims=1)
+            device["indices"].copy_(current)
+            device["tags"].copy_(tags)
+            device["lru"].copy_(lru)
+            stats.fill_(initial_counter)
+            swap_host.fill_(-9)
+            swap_device.fill_(-9)
+            expected = reference(current, requests, states, source, resident, hot_table, tags, lru, block)
+            if capture and graph is None:
+                # Capture the resident fast path, then require miss scratch on replay.
+                device["resident"].fill_(1)
+                graph = torch.npu.NPUGraph()
+                with torch.npu.graph(graph):
+                    run()
+                device["resident"].copy_(resident)
+                device["tags"].copy_(tags)
+                device["lru"].copy_(lru)
+                stats.fill_(initial_counter)
+                swap_host.fill_(-9)
+                swap_device.fill_(-9)
+                torch.npu.synchronize()
+                torch.npu.empty_cache()
+            if graph is None:
+                run()
+            else:
+                graph.replay()
+            torch.npu.synchronize()
+            actual = (output, counts, swap_host, swap_device, swap_counts, device["tags"], device["lru"])
+            assert not errors[:, 0].any(), errors.cpu().tolist()
+            for index, (value, expected_value) in enumerate(zip(actual, expected[:7])):
+                torch.testing.assert_close(value.cpu(), expected_value, rtol=0, atol=0, msg=f"Resolver output {index}")
+            if attention is not None:
+                torch.testing.assert_close(attention.cpu(), expected[0], rtol=0, atol=0)
+                assert (attention_storage[:, topk:] == -9).all()
+            torch.testing.assert_close(stats.cpu(), expected[7] + initial_counter, rtol=0, atol=0)
+            assert not errors[:, 0].any()
+    finally:
+        if graph is not None:
+            graph.reset()
