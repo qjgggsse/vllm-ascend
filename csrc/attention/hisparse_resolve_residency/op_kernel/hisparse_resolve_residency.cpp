@@ -4,11 +4,12 @@
 #if defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
 
 // arch22 (A2/A3) entry: the Resolver consumes the legacy pointer/geometry ABI
-// directly, keeping the classic AscendC UB path used on these SoCs. One block
-// per logical row, exactly like the former csrc/hisparse launcher. Stats
+// directly, keeping the classic AscendC UB path used on these SoCs. The generic
+// path uses one block per row; the dense path schedules request groups. Stats
 // accumulate in the adapter, so this entry only serves the resolve launch
 // (invalidation runs as the shared Triton kernel on every SoC).
 #include "arch22/hisparse_resolver_kernel.h"
+#include "arch22/hisparse_dense_resolver.h"
 
 extern "C" __global__ __aicore__ void hisparse_resolve_residency(
     GM_ADDR logical,
@@ -81,8 +82,13 @@ extern "C" __global__ __aicore__ void hisparse_resolve_residency(
     descriptor.geometry[23] = tilingData.attentionCapacity;
     descriptor.geometry[24] = tilingData.byteMissMask;
     AscendC::TPipe pipe;
-    Resolver resolver(descriptor, pipe);
-    resolver.Process();
+    if (TILING_KEY_IS(1)) {
+        vllm_ascend::hisparse::dense_resolver::DenseResolver resolver(descriptor, pipe);
+        resolver.Process();
+    } else if (TILING_KEY_IS(0)) {
+        Resolver resolver(descriptor, pipe);
+        resolver.Process();
+    }
 }
 
 #else

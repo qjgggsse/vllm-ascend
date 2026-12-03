@@ -233,7 +233,28 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     tiling.SaveToBuffer(rawTiling->GetData(), rawTiling->GetCapacity());
     rawTiling->SetDataSize(tiling.GetDataSize());
 
-    context->SetBlockDim(static_cast<uint32_t>(rows));
+    // Keep the mainline generic/SIMT paths outside the bounded dense geometry.
+    // Attention is reused only within this group's storage before publication.
+    constexpr int64_t dense_topk = 2048;
+    constexpr int64_t dense_page_rows = 128;
+    constexpr int64_t dense_max_columns = 256;
+    const bool denseMap = arch22 && topk == dense_topk && (hot == 4096 || hot == 8192) &&
+        attention != nullptr && attention->GetOriginShape().GetDimNum() == 2 &&
+        attention->GetOriginShape().GetDim(0) >= rows && attention->GetOriginShape().GetDim(1) >= topk &&
+        source != nullptr && resident != nullptr &&
+        source->GetOriginShape().GetDim(0) >=
+            (states ? states->GetOriginShape().GetDim(0) : tagShape.GetDim(0)) &&
+        source->GetOriginShape().GetDim(1) > 0 && source->GetOriginShape().GetDim(1) <= dense_max_columns &&
+        resident->GetOriginShape().GetDim(1) == source->GetOriginShape().GetDim(1) &&
+        *sourceBlockSize == dense_page_rows && *residentBlockSize == dense_page_rows &&
+        *hotBlockSize == dense_page_rows &&
+        resolver_arch22_dense_scratch_bytes(hot, source->GetOriginShape().GetDim(1)) <= ubBudget;
+    const uint32_t blocks = denseMap ? ascendcPlatform.GetCoreNumAiv() : static_cast<uint32_t>(rows);
+    OP_CHECK_IF(blocks == 0,
+                OP_LOGE(context->GetNodeName(), "No AIV cores available."),
+                return ge::GRAPH_FAILED);
+    context->SetBlockDim(blocks);
+    context->SetTilingKey(denseMap ? 1 : 0);
     workspace[0] = 0;
     return ge::GRAPH_SUCCESS;
 }
