@@ -344,6 +344,37 @@ def scatter_packed_kv_kernel(
 
 
 @triton.jit
+def gather_prefill_pages_kernel(
+    host_address,
+    resident,
+    destination,
+    host_rows,
+    gpu_rows,
+    HOST_ROWS: tl.constexpr,
+    RESIDENT_ROWS: tl.constexpr,
+    RESIDENT_BLOCK: tl.constexpr,
+    RESIDENT_STRIDE: tl.constexpr,
+    ROW_BYTES: tl.constexpr,
+    BLOCK_BYTES: tl.constexpr,
+):
+    page = tl.program_id(0)
+    row = page * RESIDENT_BLOCK
+    gpu = tl.load(gpu_rows + row).to(tl.int64)
+    host = tl.load(host_rows + row).to(tl.int64)
+    byte = tl.program_id(1) * BLOCK_BYTES + tl.arange(0, BLOCK_BYTES)
+    valid = byte < RESIDENT_BLOCK * ROW_BYTES
+    if gpu >= 0 and gpu + RESIDENT_BLOCK <= RESIDENT_ROWS:
+        source_offset = gpu // RESIDENT_BLOCK * RESIDENT_STRIDE + gpu % RESIDENT_BLOCK * ROW_BYTES
+        data = tl.load(resident + source_offset + byte, mask=valid, other=0)
+    elif host >= 0 and host + RESIDENT_BLOCK <= HOST_ROWS:
+        source = host_address.to(tl.pointer_type(tl.uint8))
+        data = tl.load(source + host * ROW_BYTES + byte, mask=valid, other=0)
+    else:
+        data = tl.full((BLOCK_BYTES,), 0, tl.uint8)
+    tl.store(destination + row * ROW_BYTES + byte, data, mask=valid)
+
+
+@triton.jit
 def gather_resident_rows_kernel(
     source,
     destination,
