@@ -979,6 +979,30 @@ def prefill_mask_builder(monkeypatch):
     return build
 
 
+def test_c8_mixed_stream_is_available_after_metadata_free_warmup(monkeypatch):
+    from vllm.v1.worker.workspace import current_workspace_manager, init_workspace_manager, reset_workspace_manager
+
+    reset_workspace_manager()
+    init_workspace_manager(torch.device("cpu"))
+    stream = object()
+    monkeypatch.setattr(torch.npu, "Stream", lambda: stream)
+    monkeypatch.setattr(sfa_hisparse.AscendSFAImpl, "forward", lambda *args, **kwargs: None)
+    impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+    impl.enable_sparse_sfa_c8 = True
+    impl.pcp_enabled = False
+    impl.qk_rope_head_dim = 64
+    impl._c8_length_workspace = lambda: None
+    impl.index_group_index = 1
+    impl.index_group = NS(prepare_for_batch=lambda *args: None)
+    try:
+        impl.forward("layer", torch.empty(0), None, None)
+        current_workspace_manager().lock()
+        assert impl._mixed_decode_stream() is stream
+        impl.forward("layer", torch.empty(0), None, None)
+    finally:
+        reset_workspace_manager()
+
+
 @pytest.mark.parametrize("boundaries,rows,num_decodes", [([0, 4], 4, 0), ([0, 1, 5], 8, 1)])
 def test_prefill_mask_is_reused_without_mutating_layer_topk(
     prefill_mask_builder, monkeypatch, boundaries, rows, num_decodes
