@@ -717,6 +717,19 @@ class AscendHiSparseImpl(AscendSFAImpl):
         )
         return output
 
+    def _stage_prefill_rows(self, host, metadata):
+        cache = self.hisparse_cache
+        plan = metadata.prefill.host_staging_plan
+        if self.enable_sparse_sfa_c8 and cache.view is not None and plan.block_size % cache.view.block_size == 0:
+            cache.ensure_prefill_gpu_sources(plan, metadata.num_decodes)
+            if plan.gpu_row_ids is not None:
+                staged = cache.runtime.cache_ops.gather_prefill_pages(
+                    host.view(-1, host.shape[-1]), cache.view.cache, plan
+                )
+                req_ids = metadata.req_id_per_token[metadata.num_decode_tokens :] - metadata.num_decodes
+                return staged, plan.block_table, req_ids
+        return self.index_group.stage_prefill_rows(self.index_group_index, host, metadata)
+
     def _execute_sparse_flash_attention_process(
         self,
         ql_nope,
@@ -776,9 +789,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             if prefill_output is None:
                 host = cache.runtime.host_cache
                 host = host.view(-1, metadata.prefill.host_staging_plan.block_size, host.shape[-1])
-                staged, staged_table, req_ids = self.index_group.stage_prefill_rows(
-                    self.index_group_index, host, metadata
-                )
+                staged, staged_table, req_ids = self._stage_prefill_rows(host, metadata)
                 if (
                     (self.enable_sparse_sfa_c8 or self.qk_rope_head_dim)
                     and staged.shape[1] % PA_BLOCK_ALIGNMENT == 0
