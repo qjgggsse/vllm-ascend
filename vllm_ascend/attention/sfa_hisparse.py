@@ -3,6 +3,7 @@
 """Ascend SFA execution over upstream HiSparse's resident and hot cache pool."""
 
 import math
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import cast
 
@@ -416,11 +417,20 @@ class AscendHiSparseImpl(AscendSFAImpl):
         )
         finish_hisparse_kv_update(cache, attn_metadata)
 
+    def _mixed_decode_stream(self):
+        return current_workspace_manager().get_persistent_resource(
+            ("ascend_hisparse_mixed_decode_stream",), torch.npu.Stream
+        )
+
     def forward(self, layer_name, hidden_states, kv_cache, attn_metadata, output=None):
         if self.enable_sparse_sfa_c8:
             self._c8_length_workspace()
             if self.pcp_enabled:
                 self._pcp_prolog_workspace()
+            else:
+                # Warmup need not contain a mixed batch. Create the stream
+                # before the workspace manager locks its resource registry.
+                self._mixed_decode_stream()
         else:
             self._workspace(hidden_states.dtype)
         if self.qk_rope_head_dim and not self.enable_sparse_sfa_c8:
@@ -754,32 +764,47 @@ class AscendHiSparseImpl(AscendSFAImpl):
         outputs = []
         num_decode = metadata.num_decode_tokens
         cache = self.hisparse_cache
-        if num_decode:
-            assert cache.source_block_table is not None
-            # Keep mixed prefill/decode batches on the NPU residency resolver.
-            # The generic index-group resident shortcut uses the CUDA sparse
-            # index converter when a batch also contains prefill tokens.
-            physical = cache.swap_in(
-                metadata.req_id_per_token[:num_decode],
-                block_table=cache.source_block_table,
-                logical_topk_indices=logical[:num_decode],
-                block_size=metadata.block_size,
-                num_valid_rows=metadata.query_start_loc[-1:],
-            )
-            lengths = None
-            if self.enable_sparse_sfa_c8:
-                query_lengths, key_length = cache.runtime.cache_ops.attention_lengths
-                lengths = query_lengths[num_decode : num_decode + 1], key_length
-            outputs.append(
-                self._attention_physical(
-                    ql_nope[:num_decode],
-                    q_pe[:num_decode] if q_pe is not None else None,
-                    self.index_group.physical_kv_cache(self.index_group_index),
-                    physical,
-                    indices_are_mapped=cache.runtime.cache_ops.attention_capacity > 0,
-                    lengths=lengths,
+        decode_stream = None
+        if (
+            self.enable_sparse_sfa_c8
+            and not self.pcp_enabled
+            and num_decode
+            and metadata.num_prefills
+            and not metadata.hisparse_for_capture
+            and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
+        ):
+            # Decode and prefill own disjoint request rows. Let decode's
+            # residency planning and Host reads overlap prefill computation.
+            # The join below also protects shared scratch before the next layer.
+            decode_stream = self._mixed_decode_stream()
+            decode_stream.wait_stream(torch.npu.current_stream())
+        with torch.npu.stream(decode_stream) if decode_stream is not None else nullcontext():
+            if num_decode:
+                assert cache.source_block_table is not None
+                # Keep mixed prefill/decode batches on the NPU residency resolver.
+                # The generic index-group resident shortcut uses the CUDA sparse
+                # index converter when a batch also contains prefill tokens.
+                physical = cache.swap_in(
+                    metadata.req_id_per_token[:num_decode],
+                    block_table=cache.source_block_table,
+                    logical_topk_indices=logical[:num_decode],
+                    block_size=metadata.block_size,
+                    num_valid_rows=metadata.query_start_loc[-1:],
                 )
-            )
+                lengths = None
+                if self.enable_sparse_sfa_c8:
+                    query_lengths, key_length = cache.runtime.cache_ops.attention_lengths
+                    lengths = query_lengths[num_decode : num_decode + 1], key_length
+                outputs.append(
+                    self._attention_physical(
+                        ql_nope[:num_decode],
+                        q_pe[:num_decode] if q_pe is not None else None,
+                        self.index_group.physical_kv_cache(self.index_group_index),
+                        physical,
+                        indices_are_mapped=cache.runtime.cache_ops.attention_capacity > 0,
+                        lengths=lengths,
+                    )
+                )
         if metadata.num_prefills:
             query = ql_nope[num_decode:]
             query_rope = q_pe[num_decode:] if q_pe is not None else None
@@ -810,6 +835,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     physical = physical.masked_fill(selected < 0, -1).to(torch.int32)
                     prefill_output = self._attention_physical(query, query_rope, staged, physical)
             outputs.append(prefill_output)
+        if decode_stream is not None:
+            torch.npu.current_stream().wait_stream(decode_stream)
         if not outputs:
             return torch.zeros_like(ql_nope)
         result = torch.cat(outputs, dim=0) if len(outputs) > 1 else outputs[0]
