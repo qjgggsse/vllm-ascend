@@ -28,6 +28,36 @@ Host address. Dimensions and strides are nonnegative integer attributes, with
 positive block sizes and row widths. Byte strides and element strides are
 distinguished below; the Python wrappers supply the launch geometry.
 
+### `gather_prefill_pages_kernel`
+
+`HiSparseNPUOps.gather_prefill_pages` stages a Core prefill plan in one pass.
+Each program copies a contiguous byte tile within one Resident subpage. It
+uses the Resident source when present, otherwise the mapped Host source;
+invalid padding is zero-filled. This avoids first copying Resident rows and
+then overwriting Host misses in a second gather.
+
+The plan must contain consecutive Host rows within every Host page and
+consecutive Resident rows within each Resident subpage. The Host page size
+must be divisible by the Resident block size. Arbitrary token gather plans
+continue to use the existing gather APIs. Layer gaps use the Resident byte
+stride and are never copied into staging.
+
+| Parameter | Role | Type/layout |
+| --- | --- | --- |
+| `host_address` | Registered Host storage | Device-accessible address |
+| `resident`, `destination` | Source slab and output staging | Byte views; output contiguous |
+| `host_rows`, `gpu_rows` | Page-aligned row mappings; negative means absent | Contiguous INT32 |
+| `HOST_ROWS`, `RESIDENT_ROWS` | Source bounds | Compile-time integers |
+| `RESIDENT_BLOCK`, `RESIDENT_STRIDE` | Rows per subpage, bytes between Resident blocks | Compile-time integers |
+| `ROW_BYTES`, `BLOCK_BYTES` | Bytes per KV row, bytes per copy tile | Compile-time integers |
+
+Production uses this path for C8 prefill staging. It preserves packed bytes,
+including scales and RoPE, and introduces no CPU read of device metadata.
+The caller owns stream ordering and the registered Host allocation. Graph
+replay reads current mappings; block geometry and tile size specialize the
+kernel. Subpage sizes 32/64/128, changing sources, padding, layer gaps and
+replay are covered in `triton/test_hisparse_gather_plan.py`.
+
 ### `scatter_min_representatives`
 
 The Ascend prefill adapter uses this wrapper for Core's representative-page
