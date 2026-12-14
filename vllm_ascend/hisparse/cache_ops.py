@@ -16,6 +16,7 @@ from vllm.triton_utils import triton
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.host_pool import MappedHostTensor
 from vllm_ascend.ops.triton.hisparse import (
+    gather_prefill_pages_kernel,
     gather_resident_rows_kernel,
     gather_rows_kernel,
     invalidate_kernel,
@@ -288,6 +289,49 @@ class HiSparseNPUOps:
             arguments["max_union_rows"],
             self.attention_capacity,
         )
+
+    def gather_prefill_pages(self, host_cache, resident_cache, plan) -> torch.Tensor:
+        """Stage complete pages from either Resident or Host in one byte copy.
+
+        Core's staging plan has consecutive Host rows within each page and
+        consecutive Resident rows within each resident subpage. Do not use this
+        path for arbitrary per-token gather plans.
+        """
+        row_bytes, resident_block, resident_rows, resident_stride = _cache_layout(host_cache, resident_cache)
+        _check_packed_cache(resident_cache)
+        if plan.block_size % resident_block or plan.row_ids.numel() % plan.block_size:
+            raise ValueError("HiSparse prefill pages must contain whole Resident subpages")
+        if plan.gpu_row_ids is None or plan.gpu_row_ids.shape != plan.row_ids.shape:
+            raise ValueError("HiSparse prefill requires resolved Resident sources")
+        for name, rows in (("row_ids", plan.row_ids), ("gpu_row_ids", plan.gpu_row_ids)):
+            _check_tensor(rows, name, resident_cache.device, (torch.int32,), ndim=2)
+        if self.host_mapping.device != resident_cache.device:
+            raise ValueError("HiSparse host registration must belong to the cache device")
+        num_rows = plan.row_ids.numel()
+        staged = torch.empty(
+            (num_rows // plan.block_size, plan.block_size, host_cache.shape[-1]),
+            dtype=host_cache.dtype,
+            device=resident_cache.device,
+        )
+        if num_rows:
+            tile_bytes = 4096
+            gather_prefill_pages_kernel[
+                (num_rows // resident_block, triton.cdiv(resident_block * row_bytes, tile_bytes))
+            ](
+                self.host_mapping.address_of(host_cache),
+                resident_cache.view(torch.uint8),
+                staged.view(torch.uint8),
+                plan.row_ids,
+                plan.gpu_row_ids,
+                HOST_ROWS=host_cache.shape[0],
+                RESIDENT_ROWS=resident_rows,
+                RESIDENT_BLOCK=resident_block,
+                RESIDENT_STRIDE=resident_stride,
+                ROW_BYTES=row_bytes,
+                BLOCK_BYTES=tile_bytes,
+                multibuffer=False,
+            )
+        return staged
 
     def hisparse_gather_compact(
         self, host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts
